@@ -455,7 +455,7 @@ async function run() {
           { $set: { sessionId: sid, sessions: addSess(await usersCollection.findOne({ email: decodedFirebase.email }, { collation: { locale: 'en', strength: 2 } }) || {}, sid, req) } },
           { collation: { locale: 'en', strength: 2 } }
         );
-        const token = jwt.sign({ email: decodedFirebase.email, sid }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: '1h' });
+        const token = jwt.sign({ email: decodedFirebase.email, sid }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: '12h' });
         res.send({ token });
       } catch (error) {
         console.error('JWT ERROR:', error.code, error.message);
@@ -1196,6 +1196,7 @@ async function run() {
           isStaff: true,
           slug: req.client.slug,
           dealerName: req.client.name,
+          assignedCompanies: s.assignedCompanies || [],
           permissions: s.permissions || {},
           limitExceeded: limitInfo.limitExceeded,
           userLimit: limitInfo.userLimit,
@@ -1592,11 +1593,10 @@ async function run() {
     // staff শুধু এই "Save ..." feature গুলো PUT করতে পারবে (সংশ্লিষ্ট module এ Add বা Edit থাকলে)
     const STAFF_FEATURE_KEYS = {
       orderSaveRoute: ['create_order', 'wholesale'],
-      orderSaveSr: ['create_order', 'wholesale'],
       orderSaveDsr: ['create_order', 'wholesale'],
       orderDirectSales: ['create_order', 'wholesale'],
-      orderPaymentMethod: ['create_order', 'wholesale'],
-      purchasePaymentMethod: ['purchase_add', 'purchase_all'],
+      orderPaymentMethod: ['create_order', 'wholesale', 'sales_delivery'],
+      purchasePaymentMethod: ['purchase_add', 'purchase_all', 'purchase_receive'],
     };
     const LOOKUP_READ = ['/product', '/category', '/unit', '/company', '/customer', '/route', '/user', '/userRole'];
     const FIN_READ = [
@@ -1617,12 +1617,14 @@ async function run() {
       wholesale: { apis: ['/sales'], reads: [...SALES_FORM_READ, '/sales-sr-target'] },
       create_order: { apis: ['/sales'], reads: SALES_FORM_READ },
       sales_return: { apis: ['/sales'], reads: SALES_FORM_READ },
+      sales_delivery: { apis: ['/sales'], reads: SALES_FORM_READ },
       sales_bulk_return: { apis: ['/sales-bulk-return', '/sales-bulk-return-resync'], reads: SALES_FORM_READ },
       sales_due_payment: { apis: ['/sales-due-payment'], reads: SALES_FORM_READ },
       sales_sr_target: { apis: ['/sales-sr-target'], reads: ['/sales'] },
       purchase_add: { apis: ['/purchase'], reads: PURCHASE_FORM_READ },
       purchase_all: { apis: ['/purchase'], reads: PURCHASE_FORM_READ },
       purchase_return: { apis: ['/purchase'], reads: PURCHASE_FORM_READ },
+      purchase_receive: { apis: ['/purchase'], reads: PURCHASE_FORM_READ },
       purchase_bulk_return: { apis: ['/purchase-bulk-return', '/bulk-return-stock'], reads: PURCHASE_FORM_READ },
       purchase_due_payment: { apis: ['/purchase-due-payment'], reads: FIN_READ },
       product: { apis: ['/product'], reads: ['/stock-purchase'] },
@@ -1753,6 +1755,13 @@ async function run() {
       const sperm = req.staff.permissions || {};
       const hasP = (k, a) => Array.isArray(sperm[k]) && sperm[k].includes(a);
 
+      // একটা return entry approve / delete: purchase_return বা sales_return permission
+      const rm = req.path.match(/^\/(purchase|sales)\/[^/]+\/return\/[^/]+(\/approve)?$/);
+      if (rm) {
+        const modKey = rm[1] === 'purchase' ? 'purchase_return' : 'sales_return';
+        return hasP(modKey, rm[2] ? 'put' : 'delete') ? next() : deny();
+      }
+
       // নতুন purchase তৈরি: শুধু purchase_add এর Add দিয়ে
       if (action === 'post' && /^\/purchase\/?$/.test(req.path)) {
         return hasP('purchase_add', 'post') ? next() : deny();
@@ -1765,6 +1774,7 @@ async function run() {
       // শুধু purchase_return Edit থাকলে body কেটে শুধু returnHistory রাখা হয়
       if (action === 'put' && req.method === 'PUT' && /^\/purchase\/[^/]+$/.test(req.path)) {
         if (hasP('purchase_all', 'put')) return next();
+        if (hasP('purchase_receive', 'put') && req.body?.receiveStatus === 'Received') return next();
         if ((hasP('purchase_return', 'put') || hasP('purchase_return', 'post')) && Array.isArray(req.body?.returnHistory)) {
           req.body = { returnHistory: req.body.returnHistory };
           return next();
@@ -1775,6 +1785,7 @@ async function run() {
       // শুধু sales_return Edit থাকলে body কেটে শুধু returnHistory রাখা হয়
       if (action === 'put' && req.method === 'PUT' && /^\/sales\/[^/]+$/.test(req.path)) {
         if (hasP('wholesale', 'put')) return next();
+        if (hasP('sales_delivery', 'put') && req.body?.status === 'Delivered') return next();
         if ((hasP('sales_return', 'put') || hasP('sales_return', 'post')) && Array.isArray(req.body?.returnHistory)) {
           req.body = { returnHistory: req.body.returnHistory };
           return next();
@@ -1810,7 +1821,7 @@ async function run() {
     app.use(async (req, res, next) => {
       if (!req.staff) return next(); // dealer (Super Admin) এর সব access
       if (req.method !== 'PUT' && req.method !== 'DELETE' && req.method !== 'PATCH') return next();
-      const m = req.path.match(/^\/(user|user-permission)\/([^/]+)(?:\/logout)?$/);
+      const m = req.path.match(/^\/(user|user-permission)\/([^/]+)(?:\/(?:logout|companies))?$/);
       if (!m) return next();
       const kind = m[1];
       const targetId = m[2];
@@ -1899,6 +1910,8 @@ async function run() {
       if (phone) {
         const phoneDup = await userCollection.findOne({ phone, ...notSelf });
         if (phoneDup) return { error: 'This phone number already exists!' };
+      } else if (await userCollection.findOne({ name, ...notSelf }, CI)) {
+        return { error: 'একই নামের user আগে থেকেই আছে, তাই Phone number দিতে হবে!' };
       }
 
       let passwordHash = null;
@@ -1994,8 +2007,12 @@ async function run() {
     // কোন কোন route এ transaction লাগবে
     const STOCK_TX_RULES = [
       { methods: ['POST'], re: /^\/(stock-adjustment|sales-damage|sales-bulk-return|sales-bulk-return-resync|purchase-bulk-return|sales)$/ },
+      { methods: ['POST'], re: /^\/damage-return$/ },
+      { methods: ['PUT'], re: /^\/damage-return\/[^/]+$/ },
       { methods: ['PUT', 'DELETE'], re: /^\/(stock-adjustment|purchase|sales)\/[^/]+$/ },
       { methods: ['PUT'], re: /^\/(sales-damage|sales-bulk-return|purchase-bulk-return)\/[^/]+$/ },
+      { methods: ['DELETE'], re: /^\/(sales-bulk-return|purchase-bulk-return)\/[^/]+$/ },
+      { methods: ['DELETE'], re: /^\/(sales|purchase)\/[^/]+\/return\/[^/]+$/ },
       { methods: ['PATCH'], re: /^\/stock-purchase\/[^/]+\/sell-price$/ },
     ];
     app.use((req, res, next) => {
@@ -2093,6 +2110,401 @@ async function run() {
       }
     });
 
+
+    // ===== v1.13al: amount validation + delete usage check =====
+    // income / expense / routeExpense / transfer / adjustment / investment এর amount ঠিক না হলে আটকায়
+    app.use((req, res, next) => {
+      if (req.method !== 'POST' && req.method !== 'PUT') return next();
+      const m = req.path.match(/^\/(income|expense|routeExpense|transfer|adjustment|investment)(?:\/[^/]+)?$/);
+      if (!m) return next();
+      const raw = req.body?.amount;
+      if (raw === undefined && req.method === 'PUT') return next();
+      const n = typeof raw === 'number' ? raw : (typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN);
+      const bad = !Number.isFinite(n) || n > 1e12 || (m[1] === 'investment' ? n < 0 : n <= 0);
+      if (bad) return res.status(400).send({ message: 'Amount সঠিক নয়! শূন্যের বেশি একটা সংখ্যা দিন।' });
+      next();
+    });
+
+    const hasAny = async (col, q) => !!(await col.findOne(q, { projection: { _id: 1 } }));
+    const nameUsed = async (checks) => {
+      for (const [col, q] of checks) if (await hasAny(col, q)) return true;
+      return false;
+    };
+    const blockedMsg = (what) => `এই ${what} আগে ব্যবহার হয়েছে, তাই delete করা যাবে না!`;
+    const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const phoneCond = (f, ph) => (ph ? { $or: [{ [f]: ph }, { [f]: { $in: ['', null] } }] } : {});
+
+    // ===== v1.13am: server-side duplicate check =====
+    const trimS = (v) => String(v ?? '').trim();
+    const dupMsg = (what) => `এই ${what} আগে থেকেই আছে!`;
+    const notId = (exceptId) => (exceptId && ObjectId.isValid(String(exceptId)) ? { _id: { $ne: new ObjectId(String(exceptId)) } } : {});
+
+    const nameDup = async (col, name, exceptId) => {
+      const n = trimS(name);
+      if (!n) return false;
+      return !!(await col.findOne({ name: n, ...notId(exceptId) }, { ...CI, projection: { _id: 1 } }));
+    };
+
+    const productDup = async (item, exceptId) => {
+      const pn = trimS(item.productName);
+      if (!pn) return false;
+      const list = await productCollection.find({ productName: pn, company: trimS(item.company), ...notId(exceptId) }, CI).toArray();
+      const cc = trimS(item.companyContact);
+      return list.some((p) => !cc || !trimS(p.companyContact) || trimS(p.companyContact) === cc);
+    };
+
+    // company / customer: contactNumber ও businessNumber unique (খালি হলে চেক নয়)
+    const partyDup = async (col, item, exceptId) => {
+      const cn = trimS(item.contactNumber);
+      const bn = trimS(item.businessNumber);
+      if (cn && (await hasAny(col, { contactNumber: cn, ...notId(exceptId) }))) return 'contact number';
+      if (bn && (await hasAny(col, { businessNumber: bn, ...notId(exceptId) }))) return 'business number';
+      return '';
+    };
+
+    // (v1.13bd) একই নামের company / customer / user আগে থাকলে ফোন দেওয়া বাধ্যতামূলক (আলাদা করার জন্য)
+    const PHONE_NEED_MSG = 'একই নামের আগে থেকেই আছে, তাই আলাদা করতে Phone number দিতে হবে!';
+    const needPhone = async (col, nameField, phoneField, item, exceptId) => {
+      const n = trimS(item[nameField]);
+      if (!n || trimS(item[phoneField])) return false;
+      return !!(await col.findOne({ [nameField]: n, ...notId(exceptId) }, { ...CI, projection: { _id: 1 } }));
+    };
+
+    const investmentDup = async (item) => {
+      const t = item.accountType;
+      if (t === 'Cash') return hasAny(investmentCollection, { accountType: 'Cash' });
+      if (t === 'Bank') return hasAny(investmentCollection, { accountType: 'Bank', bankName: trimS(item.bankName), accountNumber: trimS(item.accountNumber) });
+      if (t === 'Mobile Banking') return hasAny(investmentCollection, { accountType: 'Mobile Banking', accountName: trimS(item.accountName), accountNumber: trimS(item.accountNumber) });
+      return false;
+    };
+
+    const productUsed = async (p) => {
+      const name = p.productName;
+      const company = p.company;
+      const idStr = String(p._id);
+      if (await hasAny(stockPurchaseCollection, { productName: name, company })) return true;
+      if (await hasAny(purchaseCollection, { company, $or: [{ 'items.productName': name }, { 'freeItems.productName': name }] })) return true;
+      const el = { $elemMatch: { productName: name, company } };
+      if (await hasAny(salesCollection, { $or: [{ 'items.productId': idStr }, { 'freeItems.productId': idStr }, { items: el }, { freeItems: el }, { damageItems: el }, { returnItems: el }] })) return true;
+      for (const col of [salesBulkReturnCollection, salesDamageCollection, damageReturnCollection, purchaseBulkReturnCollection, stockAdjustmentCollection]) {
+        if (await hasAny(col, { 'items.productId': idStr })) return true;
+      }
+      return false;
+    };
+
+    const companyUsed = async (c) => {
+      const name = c.businessName;
+      const ph = c.contactNumber || '';
+      const idStr = String(c._id);
+      for (const [col, f] of [[purchaseCollection, 'phone'], [purchaseBulkReturnCollection, 'phone'], [damageReturnCollection, 'phone'], [stockAdjustmentCollection, 'phone'], [productCollection, 'companyContact']]) {
+        if (await hasAny(col, { company: name, ...phoneCond(f, ph) })) return true;
+      }
+      return hasAny(PurchaseDuePaymentCollection, { $or: [{ companyId: idStr }, { company: name, ...phoneCond('companyContact', ph) }] });
+    };
+
+    const customerUsed = async (c) => {
+      const name = c.businessName;
+      const ph = c.contactNumber || '';
+      const idStr = String(c._id);
+      for (const [col, f] of [[salesCollection, 'phone'], [salesBulkReturnCollection, 'phone'], [salesDamageCollection, 'phone'], [SalesDuePaymentCollection, 'customerContact']]) {
+        if (await hasAny(col, { $or: [{ customerId: idStr }, { customer: name, ...phoneCond(f, ph) }] })) return true;
+      }
+      return false;
+    };
+
+    const investmentUsed = async (inv) => {
+      const t = inv.accountType;
+      const q = { accountType: t };
+      if (t === 'Bank') {
+        if (inv.bankName) q.bankName = inv.bankName;
+        if (inv.accountNumber) q.accountNumber = inv.accountNumber;
+      } else if (t === 'Mobile Banking') {
+        if (inv.accountName) q.accountName = inv.accountName;
+        if (inv.accountNumber) q.accountNumber = inv.accountNumber;
+      }
+      for (const col of [incomeCollection, expenseCollection, routeExpenseCollection]) {
+        if (await hasAny(col, q)) return true;
+      }
+      const tq = t === 'Cash'
+        ? { $or: [{ transferFrom: 'Cash' }, { transferTo: 'Cash' }] }
+        : inv.accountNumber
+          ? { $or: [{ fromAccount: { $regex: escRe(inv.accountNumber) } }, { toAccount: { $regex: escRe(inv.accountNumber) } }] }
+          : null;
+      return tq ? hasAny(transferCollection, tq) : false;
+    };
+
+    // purchase এর পণ্য বিক্রি / return / damage / adjustment এ গেলে delete বন্ধ
+    const purchaseLocked = async (p) => {
+      if (Array.isArray(p.returnHistory) && p.returnHistory.length > 0) return 'return';
+      const ids = (await stockPurchaseCollection.find({ purchaseId: String(p._id) }, { projection: { _id: 1 } }).toArray()).map((b) => String(b._id));
+      if (!ids.length) return '';
+      const q = { 'stockAllocations.batchId': { $in: ids } };
+      if (await hasAny(salesCollection, q)) return 'sold';
+      for (const col of [salesBulkReturnCollection, salesDamageCollection, stockAdjustmentCollection]) {
+        if (await hasAny(col, q)) return 'used';
+      }
+      if (await hasAny(purchaseBulkReturnCollection, { ...q, purchaseId: { $ne: String(p._id) } })) return 'used';
+      return '';
+    };
+
+    // ===== v1.13at: account balance guard (R7 #52), same rules as frontend fetchAccountBalance =====
+    const abR2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const abN = (v) => Number(v) || 0;
+    const abKey = (i = {}) => `${i.accountName || i.bankName || 'Cash'}||${i.accountNumber || ''}||${i.accountBranch || ''}`;
+    const abCat = (t = '') => {
+      const s = String(t).toLowerCase();
+      return s.includes('cash') ? 'cash' : s.includes('mobile') ? 'mobile' : s.includes('bank') ? 'bank' : 'others';
+    };
+    const abLabel = (a) => {
+      if (a.accountType === 'Cash') return 'Cash';
+      if (a.accountType === 'Mobile Banking') return `${a.accountName} (${a.accountNumber})`;
+      if (a.accountType === 'Bank') return `${a.bankName} - ${a.accountNumber} (${a.accountBranch || 'Main'})`;
+      return a.accountNumber || a.accountType;
+    };
+    const abResolve = (inv, type, label) => {
+      if (label === 'Cash') {
+        const c = inv.find((x) => abCat(x.accountType) === 'cash');
+        return c ? abKey(c) : 'Cash||||';
+      }
+      const a = inv.find((x) => x.accountType === type && abLabel(x) === label);
+      return a ? abKey(a) : null;
+    };
+
+    // target = account key (string) অথবা function(inv) যা key ফেরত দেয়
+    const accountBalanceOf = async (target, excl = {}) => {
+      const [inv, adj, inc, exp, rexp, tr, pur, bulk, stk, dmgRet, dueP, sales, sBulk, sDmg, sDue] = await Promise.all([
+        investmentCollection.find().toArray(),
+        adjustmentCollection.find().toArray(),
+        incomeCollection.find().toArray(),
+        expenseCollection.find().toArray(),
+        routeExpenseCollection.find().toArray(),
+        transferCollection.find().toArray(),
+        purchaseCollection.find().toArray(),
+        purchaseBulkReturnCollection.find().toArray(),
+        stockPurchaseCollection.find().toArray(),
+        damageReturnCollection.find().toArray(),
+        PurchaseDuePaymentCollection.find().toArray(),
+        salesCollection.find().toArray(),
+        salesBulkReturnCollection.find().toArray(),
+        salesDamageCollection.find().toArray(),
+        SalesDuePaymentCollection.find().toArray(),
+      ]);
+      const key = typeof target === 'function' ? target(inv) : target;
+      if (!key) return null;
+      let bal = 0;
+      const payOk = (p) => p && abN(p.amount) > 0 && p.method;
+
+      inv.forEach((i) => {
+        if (abKey(i) !== key) return;
+        const rel = adj.filter((a) => String(a.adjustmentID) === String(i._id));
+        const dep = rel.filter((a) => a.mode === 'Deposit').reduce((s, a) => s + abN(a.amount), 0);
+        const wd = rel.filter((a) => a.mode === 'Withdraw').reduce((s, a) => s + abN(a.amount), 0);
+        bal += abN(i.amount) + dep - wd;
+      });
+      inc.forEach((i) => { if (abKey(i) === key) bal += abN(i.amount); });
+      exp.forEach((i) => { if (excl.expenseId && String(i._id) === String(excl.expenseId)) return; if (abKey(i) === key) bal -= abN(i.amount); });
+      rexp.forEach((i) => { if (excl.routeExpenseId && String(i._id) === String(excl.routeExpenseId)) return; if (abKey(i) === key) bal -= abN(i.amount); });
+      tr.forEach((t) => {
+        if (excl.transferId && String(t._id) === String(excl.transferId)) return;
+        const amt = abN(t.amount);
+        if (abResolve(inv, t.transferFrom, t.fromAccount) === key) bal -= amt;
+        if (abResolve(inv, t.transferTo, t.toAccount) === key) bal += amt;
+      });
+
+      pur.forEach((p) => {
+        (p.returnHistory || []).forEach((r) => {
+          const rp = r.payment;
+          if (payOk(rp) && abKey(rp.account || {}) === key) bal += abN(rp.amount);
+        });
+        const paid = abN(p.paidAmount);
+        if (!(paid > 0) || !p.paymentMethod) return;
+        if (abKey(p.paymentAccount || {}) !== key) return;
+        bal += abN(p.payableAmount) < 0 ? paid : -paid;
+      });
+
+      const cost = new Map(stk.map((b) => [String(b._id), abN(b.paidQty) > 0 ? abN(b.netCost) / abN(b.paidQty) : 0]));
+      bulk.forEach((r) => {
+        if (!payOk(r.payment) || abKey(r.payment.account || {}) !== key) return;
+        let stockTotal = 0;
+        let bulkTotal = 0;
+        (r.items || []).forEach((it) => {
+          const q = abN(it.totalPcs);
+          if (q <= 0) return;
+          (r.stockAllocations || [])
+            .filter((a) => String(a.productId) === String(it.productId) && (a.kind || (a.pool === 'paid' ? 'main' : 'free')) === 'main')
+            .forEach((a) => { stockTotal += (cost.get(String(a.batchId)) || 0) * abN(a.qty); });
+          bulkTotal += abN(it.buyPrice) * q;
+        });
+        bal += abR2(abN(r.payment.amount)) + abR2(bulkTotal - stockTotal);
+      });
+
+      dmgRet.forEach((r) => {
+        if (!payOk(r.payment) || abKey(r.payment.account || {}) !== key) return;
+        let profit = 0;
+        (r.items || []).forEach((it) => {
+          (it.costBreakdown || []).forEach((l) => {
+            if (l.est) return;
+            profit += abN(it.buyPrice) * abN(l.qty) - abN(l.amount);
+          });
+        });
+        bal += abR2(abN(r.payment.amount)) + abR2(profit);
+      });
+
+      dueP.forEach((p) => {
+        const amt = abN(p.amount);
+        if (!(amt > 0) || !p.paymentMethod || abKey(p.paymentAccount || {}) !== key) return;
+        const isGet = p.type === 'Get' || p.status === 'Get' || p.paymentAccount?.dueType === 'Get';
+        bal += isGet ? amt : -amt;
+      });
+
+      sales.forEach((s) => {
+        (s.returnHistory || []).forEach((r) => {
+          if (payOk(r.payment) && abKey(r.payment.account || {}) === key) bal -= abN(r.payment.amount);
+        });
+        if (s.status !== 'Delivered') return;
+        const paid = abN(s.paidAmount);
+        if (!(paid > 0) || !s.paymentMethod || abKey(s.paymentAccount || {}) !== key) return;
+        bal += abN(s.payableAmount) < 0 ? -paid : paid;
+      });
+      sBulk.forEach((r) => { if (payOk(r.payment) && abKey(r.payment.account || {}) === key) bal -= abN(r.payment.amount); });
+      sDmg.forEach((d) => { if (d.customerId && payOk(d.payment) && abKey(d.payment.account || {}) === key) bal -= abN(d.payment.amount); });
+      sDue.forEach((p) => {
+        const amt = abN(p.amount);
+        if (!(amt > 0) || !p.paymentMethod || abKey(p.paymentAccount || {}) !== key) return;
+        const isPay = p.type === 'Pay' || p.status === 'Pay' || p.paymentAccount?.dueType === 'Pay';
+        bal += isPay ? -amt : amt;
+      });
+
+      return abR2(bal);
+    };
+
+    app.use(async (req, res, next) => {
+      if (req.method !== 'POST' && req.method !== 'PUT') return next();
+      const m = req.path.match(/^\/(expense|routeExpense|transfer)(?:\/([^/]+))?$/);
+      if (!m) return next();
+      if (req.method === 'PUT' && !m[2]) return next();
+      const b = req.body || {};
+      const amount = Number(b.amount);
+      if (!Number.isFinite(amount) || amount <= 0) return next(); // amount check আগের middleware এ আছে
+      const db = tenantStore.getStore()?.dbName;
+      if (!db) return next();
+
+      const release0 = await acquireTenantLock(`acc:${db}`);
+      let released = false;
+      const release = () => { if (!released) { released = true; release0(); } };
+      res.on('finish', release);
+      res.on('close', release);
+      try {
+        const excl = {};
+        let target;
+        if (m[1] === 'transfer') {
+          if (!b.transferFrom || !b.fromAccount) { release(); return res.status(400).send({ message: 'From account দিন!' }); }
+          if (m[2]) excl.transferId = m[2];
+          target = (inv) => abResolve(inv, b.transferFrom, b.fromAccount);
+        } else {
+          if (m[2]) excl[m[1] === 'expense' ? 'expenseId' : 'routeExpenseId'] = m[2];
+          target = abKey(b);
+        }
+        const bal = await accountBalanceOf(target, excl);
+        if (bal === null) { release(); return res.status(400).send({ message: 'Account পাওয়া যায়নি!' }); }
+        if (amount > bal) {
+          release();
+          return res.status(400).send({ message: `এই account এ পর্যাপ্ত balance নেই! (আছে ৳${bal})` });
+        }
+        next();
+      } catch (e) {
+        release();
+        next(e);
+      }
+    });
+
+    // ===== v1.13au: account balance guard step 3 (adjustment, income, transfer: edit / delete) =====
+    app.use(async (req, res, next) => {
+      const m = req.path.match(/^\/(adjustment|income|transfer)(?:\/([^/]+))?$/);
+      if (!m) return next();
+      const kind = m[1];
+      const id = m[2];
+      if (req.method !== 'POST' && req.method !== 'PUT' && req.method !== 'DELETE') return next();
+      if (req.method === 'POST' && kind !== 'adjustment') return next();
+      if (req.method !== 'POST' && !(id && ObjectId.isValid(id))) return next();
+      const db = tenantStore.getStore()?.dbName;
+      if (!db) return next();
+
+      // PUT /transfer এ আগের guard আগেই lock ধরে রেখেছে, তাই আবার lock নয় (নাহলে আটকে যাবে)
+      const alreadyLocked = kind === 'transfer' && req.method === 'PUT';
+      let release = () => { };
+      if (!alreadyLocked) {
+        const release0 = await acquireTenantLock(`acc:${db}`);
+        let released = false;
+        release = () => { if (!released) { released = true; release0(); } };
+        res.on('finish', release);
+        res.on('close', release);
+      }
+      const stop = (bal) => {
+        release();
+        return res.status(400).send({ message: `এটা করলে account এর balance মাইনাস হয়ে যাবে (এখন আছে ৳${bal}), তাই করা যাবে না!` });
+      };
+      try {
+        const b = req.body || {};
+        const eff = (mode, a) => (mode === 'Withdraw' ? -abN(a) : abN(a));
+
+        if (kind === 'adjustment') {
+          const old = id ? await adjustmentCollection.findOne({ _id: new ObjectId(id) }) : null;
+          if (id && !old) return next();
+          const invId = old ? old.adjustmentID : b.adjustmentID;
+          if (!invId || !ObjectId.isValid(String(invId))) return next();
+          const inv = await investmentCollection.findOne({ _id: new ObjectId(String(invId)) });
+          if (!inv) return next();
+          const bal = await accountBalanceOf(abKey(inv));
+          const oldEff = old ? eff(old.mode, old.amount) : 0;
+          let newEff = 0;
+          if (req.method !== 'DELETE') {
+            const mg = { ...(old || {}), ...b };
+            newEff = eff(mg.mode, mg.amount);
+          }
+          if (newEff < oldEff && abR2(bal - oldEff + newEff) < 0) return stop(bal);
+          return next();
+        }
+
+        if (kind === 'income') {
+          const old = await incomeCollection.findOne({ _id: new ObjectId(id) });
+          if (!old) return next();
+          const oldKey = abKey(old);
+          const oldAmt = abN(old.amount);
+          let stays = 0;
+          if (req.method === 'PUT') {
+            const newKey = abKey({ ...old, ...b });
+            if (newKey === oldKey) stays = abN(b.amount !== undefined ? b.amount : old.amount);
+          }
+          if (stays < oldAmt) {
+            const bal = await accountBalanceOf(oldKey);
+            if (abR2(bal - oldAmt + stays) < 0) return stop(bal);
+          }
+          return next();
+        }
+
+        // transfer: টাকা যে account এ এসেছিল (To) সেটা মাইনাস হবে কিনা (From side আগের guard এ আছে)
+        const old = await transferCollection.findOne({ _id: new ObjectId(id) });
+        if (!old) return next();
+        const inv = await investmentCollection.find().toArray();
+        const oldTo = abResolve(inv, old.transferTo, old.toAccount);
+        if (!oldTo) return next();
+        const oldAmt = abN(old.amount);
+        let stays = 0;
+        if (req.method === 'PUT') {
+          const nTo = abResolve(inv, b.transferTo !== undefined ? b.transferTo : old.transferTo, b.toAccount !== undefined ? b.toAccount : old.toAccount);
+          if (nTo === oldTo) stays = abN(b.amount !== undefined ? b.amount : old.amount);
+        }
+        if (stays < oldAmt) {
+          const bal = await accountBalanceOf(oldTo);
+          if (abR2(bal - oldAmt + stays) < 0) return stop(bal);
+        }
+        return next();
+      } catch (e) {
+        release();
+        next(e);
+      }
+    });
 
     // transfer related api
 
@@ -2288,6 +2700,9 @@ async function run() {
     app.post('/investment', async (req, res) => {
       try {
         const item = req.body;
+        if (await investmentDup(item)) {
+          return res.status(400).send({ message: item.accountType === 'Cash' ? 'Cash account আগে থেকেই আছে!' : 'এই account আগে থেকেই আছে!' });
+        }
         const result = await investmentCollection.insertOne(item);
         res.send(result);
       } catch (error) {
@@ -2297,32 +2712,81 @@ async function run() {
 
 
     app.put('/investment/:id', async (req, res) => {
-      try {
-        const { id } = req.params;
-        const { _id: _ignoreId, createdAt: _ignoreCreated, ...updatedData } = req.body;
-
-        const result = await investmentCollection.updateOne(
-          { _id: new ObjectId(id) },
-          { $set: updatedData }
-        );
-
-        if (result.matchedCount === 0) {
-          return res.status(404).json({ error: 'Investment record not found' });
-        }
-
-        res.status(200).json({ message: 'Investment updated successfully' });
-      } catch (error) {
-        console.error('Error updating investment:', error);
-        res.status(500).json({ error: 'Internal Server Error' });
-      }
+      res.status(403).json({ message: 'Investment edit kora jabe na. Shudhu delete kora jabe.' });
     });
 
+
+    // ===== v1.13av: P1-6 master data validation (company / customer / product) =====
+    const vNumBad = (v) => {
+      if (v === undefined || v === null || v === '') return false;
+      const n = typeof v === 'number' ? v : typeof v === 'string' ? Number(v) : NaN;
+      return !Number.isFinite(n) || n < 0 || n > 1e12;
+    };
+    const vStrBad = (v, max) => v !== undefined && v !== null && (typeof v !== 'string' || v.length > max);
+    app.use((req, res, next) => {
+      if (req.method !== 'POST' && req.method !== 'PUT') return next();
+      const m = req.path.match(/^\/(company|customer|product)(?:\/[^/]+)?$/);
+      if (!m) return next();
+      const k = m[1];
+      const b = req.body || {};
+      const bad = (message) => res.status(400).send({ message });
+      const nameF = k === 'product' ? 'productName' : 'businessName';
+      if (req.method === 'POST' || b[nameF] !== undefined) {
+        if (typeof b[nameF] !== 'string' || !b[nameF].trim() || b[nameF].length > 200) {
+          return bad('নাম দিন (সর্বোচ্চ ২০০ অক্ষর)!');
+        }
+      }
+      const S = k === 'product'
+        ? { company: 150, companyContact: 30, sku: 100, category: 100, note: 1000, unit: 50, parentUnit: 50, subUnit: 50 }
+        : { contactNumber: 30, email: 150, contactName: 100, businessNumber: 50, address: 300, note: 1000, route: 150, openingBalanceType: 10 };
+      for (const f of Object.keys(S)) {
+        if (vStrBad(b[f], S[f])) return bad(`${f} সঠিক নয় বা অনেক বড়!`);
+      }
+      const N = k === 'product'
+        ? ['alertQuantity', 'purchasePrice', 'sellingPrice', 'mrp', 'pcsOfUnit', 'parentQty', 'subUnitQty', 'freeProductPcsQty', 'freeProductSubQty']
+        : k === 'customer' ? ['openingBalance', 'creditLimit'] : ['openingBalance'];
+      for (const f of N) {
+        if (vNumBad(b[f])) return bad(`${f} সঠিক নয়! শূন্য বা তার বেশি একটা সংখ্যা দিন।`);
+      }
+      next();
+    });
+
+    // ===== v1.13av: P1-8 investment account এ টাকার লেনদেন আছে কিনা =====
+    const investmentPaymentUsed = async (inv) => {
+      const key = abKey(inv);
+      const hit = (acc) => !!acc && abKey(acc) === key;
+      const pj = { paymentAccount: 1, paidAmount: 1, 'returnHistory.payment': 1 };
+      for (const col of [purchaseCollection, salesCollection]) {
+        const list = await col.find({}, { projection: pj }).toArray();
+        for (const d of list) {
+          if (abN(d.paidAmount) > 0 && hit(d.paymentAccount)) return true;
+          if ((d.returnHistory || []).some((r) => abN(r.payment?.amount) > 0 && hit(r.payment?.account))) return true;
+        }
+      }
+      for (const col of [purchaseBulkReturnCollection, damageReturnCollection, salesBulkReturnCollection, salesDamageCollection]) {
+        const list = await col.find({ 'payment.amount': { $exists: true } }, { projection: { payment: 1 } }).toArray();
+        if (list.some((d) => abN(d.payment?.amount) > 0 && hit(d.payment?.account))) return true;
+      }
+      for (const col of [PurchaseDuePaymentCollection, SalesDuePaymentCollection]) {
+        const list = await col.find({}, { projection: { paymentAccount: 1 } }).toArray();
+        if (list.some((d) => hit(d.paymentAccount))) return true;
+      }
+      return false;
+    };
 
     app.delete('/investment/:id', async (req, res) => {
       try {
         const id = req.params.id;
         const query = { _id: new ObjectId(id) };
+        const delInv = await investmentCollection.findOne(query);
+        if (delInv && (await investmentPaymentUsed(delInv))) {
+          return res.status(400).send({ message: 'এই account দিয়ে purchase / sales / due payment / return এর টাকা লেনদেন হয়েছে, তাই delete করা যাবে না!' });
+        }
+        if (delInv && (await investmentUsed(delInv))) {
+          return res.status(400).send({ message: 'এই account এ income / expense / transfer আছে, তাই delete করা যাবে না!' });
+        }
         const result = await investmentCollection.deleteOne(query);
+        await adjustmentCollection.deleteMany({ adjustmentID: id });
         res.send(result);
       } catch (error) {
         res.status(500).send({ error: 'Failed to delete investment' });
@@ -2477,6 +2941,7 @@ async function run() {
         const updateDoc = { $set: setDoc };
         if (Object.keys(unsetDoc).length > 0) updateDoc.$unset = unsetDoc;
         const result = await userCollection.updateOne({ _id: existing._id }, updateDoc);
+        await syncUserRename(existing, setDoc);
 
         if (result.matchedCount === 0) {
           return res.status(404).json({ error: 'User record not found' });
@@ -2505,6 +2970,43 @@ async function run() {
     });
 
     // Delete user
+    // SR কে company assign (শুধু role SR)
+    app.patch('/user/:id/companies', async (req, res) => {
+      try {
+        const { id } = req.params;
+        if (!ObjectId.isValid(id)) return res.status(404).send({ message: 'User not found' });
+        const u = await userCollection.findOne({ _id: new ObjectId(id) }, { projection: { role: 1 } });
+        if (!u) return res.status(404).send({ message: 'User not found' });
+        if (String(u.role || '').trim().toLowerCase() !== 'sr') {
+          return res.status(400).send({ message: 'শুধু SR এর জন্য company assign করা যায়!' });
+        }
+        const raw = Array.isArray(req.body?.assignedCompanies) ? req.body.assignedCompanies.slice(0, 3000) : [];
+        const allCompanies = await companyCollection.find().toArray();
+        const keyOfC = (n, p) => `${String(n || '').trim().toLowerCase()}|${String(p || '').trim()}`;
+        const real = new Map(allCompanies.map((c) => [keyOfC(c.businessName, c.contactNumber), c]));
+        const seen = new Set();
+        const list = [];
+        for (const c of raw) {
+          const k = keyOfC(c?.businessName, c?.contactNumber);
+          const found = real.get(k);
+          if (!found || seen.has(k)) continue;
+          seen.add(k);
+          list.push({
+            companyId: String(found._id),
+            businessName: found.businessName,
+            contactNumber: found.contactNumber || '',
+          });
+        }
+        await userCollection.updateOne(
+          { _id: u._id },
+          { $set: { assignedCompanies: list, assignedCompaniesAt: new Date() } }
+        );
+        res.send({ success: true, assignedCompanies: list });
+      } catch (error) {
+        res.status(500).send({ message: 'Failed to assign company' });
+      }
+    });
+
     app.delete('/user/:id', async (req, res) => {
       try {
         const id = req.params.id;
@@ -2570,6 +3072,14 @@ async function run() {
         // role এর নাম বদলালে ওই role এর সব user এর role ও বদলে যাবে
         if (existingRole.role && existingRole.role !== roleName) {
           await userCollection.updateMany({ role: existingRole.role }, { $set: { role: roleName } });
+          await syncSafe('sales.createdByRole', () => salesCollection.updateMany({ createdByRole: existingRole.role }, { $set: { createdByRole: roleName } }));
+          await syncSafe('sales.collectedByRole', () =>
+            salesCollection.updateMany(
+              { 'returnHistory.collectedByRole': existingRole.role },
+              { $set: { 'returnHistory.$[r].collectedByRole': roleName } },
+              { arrayFilters: [{ 'r.collectedByRole': existingRole.role }] }
+            )
+          );
         }
 
         if (result.matchedCount === 0) {
@@ -2606,6 +3116,300 @@ async function run() {
 
 
 
+    // ===== Rename Sync (v1.13a): company / customer / product এর নাম বা ফোন বদলালে পুরনো সব record এও বদলে যাবে =====
+    const syncSafe = async (label, fn) => {
+      try { await fn(); } catch (e) { console.error('renameSync failed:', label, e.message); }
+    };
+    const phoneOr = (field, phone) => ({ $or: [{ [field]: phone }, { [field]: { $in: ['', null] } }] });
+    // array এর ভেতরের element এর field বদলায় (arrQ = খোঁজার path, arrU = বদলানোর path)
+    const arrSet = (label, col, arrQ, arrU, qField, qVal, setField, setVal, extra, elemCond) =>
+      syncSafe(label, () => col.updateMany(
+        { [`${arrQ}.${qField}`]: qVal, ...(extra || {}) },
+        { $set: { [`${arrU}.$[e].${setField}`]: setVal } },
+        { arrayFilters: [elemCond || { [`e.${qField}`]: qVal }] }
+      ));
+    const SIMPLE_ITEMS = [['items', 'items']];
+    const PUR_ARRS = [
+      ['items', 'items'], ['freeItems', 'freeItems'], ['returnItems', 'returnItems'], ['damageItems', 'damageItems'],
+      ['orderSnapshot.items', 'orderSnapshot.items'], ['orderSnapshot.freeItems', 'orderSnapshot.freeItems'],
+      ['returnHistory.items', 'returnHistory.$[].items'], ['returnHistory.freeItems', 'returnHistory.$[].freeItems'],
+    ];
+    const SALE_ARRS = [
+      ['items', 'items'], ['freeItems', 'freeItems'], ['damageItems', 'damageItems'], ['returnItems', 'returnItems'],
+      ['orderSnapshot.items', 'orderSnapshot.items'], ['orderSnapshot.freeItems', 'orderSnapshot.freeItems'],
+      ['orderSnapshot.damageItems', 'orderSnapshot.damageItems'], ['orderSnapshot.returnItems', 'orderSnapshot.returnItems'],
+      ['returnHistory.items', 'returnHistory.$[].items'], ['returnHistory.freeItems', 'returnHistory.$[].freeItems'],
+    ];
+
+    const syncCompanyRename = async (cid, oldC, body) => {
+      const oldName = oldC.businessName;
+      const oldPhone = oldC.contactNumber || '';
+      const newName = body.businessName !== undefined ? body.businessName : oldName;
+      const newPhone = body.contactNumber !== undefined ? body.contactNumber : oldPhone;
+      if (oldName === newName && oldPhone === newPhone) return;
+      const idStr = String(cid);
+      const sameNameOther = (await companyCollection.countDocuments({ _id: { $ne: oldC._id }, businessName: oldName })) > 0;
+
+      // নাম + ফোন দুটোই থাকে এমন collection
+      const T = [
+        ['purchase', purchaseCollection, 'company', 'phone', null],
+        ['purchaseBulkReturn', purchaseBulkReturnCollection, 'company', 'phone', null],
+        ['damageReturn', damageReturnCollection, 'company', 'phone', null],
+        ['stockAdjustment', stockAdjustmentCollection, 'company', 'phone', null],
+        ['purchaseDue', PurchaseDuePaymentCollection, 'company', 'companyContact', 'companyId'],
+        ['product', productCollection, 'company', 'companyContact', null],
+        ['stockBatch', stockPurchaseCollection, 'company', 'companyContact', null],
+      ];
+      for (const [label, col, nf, pf, idf] of T) {
+        const byName = { [nf]: oldName, ...phoneOr(pf, oldPhone) };
+        await syncSafe(label, () =>
+          col.updateMany(idf ? { $or: [{ [idf]: idStr }, byName] } : byName, { $set: { [nf]: newName, [pf]: newPhone } })
+        );
+      }
+
+      // SR এর assigned company
+      await syncSafe('assignedCompanies', () =>
+        userCollection.updateMany(
+          { 'assignedCompanies.companyId': idStr },
+          { $set: { 'assignedCompanies.$[c].businessName': newName, 'assignedCompanies.$[c].contactNumber': newPhone } },
+          { arrayFilters: [{ 'c.companyId': idStr }] }
+        )
+      );
+
+      // item array এর company + companyContact (নাম ও ফোন দুটোই মিললে, তাই একই নামের অন্য company ছোঁয়া হয় না)
+      if (oldPhone) {
+        const ITEMCOMP = [
+          ['purchase', purchaseCollection, [['freeItems', 'freeItems'], ['returnItems', 'returnItems'], ['damageItems', 'damageItems'], ['orderSnapshot.freeItems', 'orderSnapshot.freeItems']]],
+          ['purchaseBulkReturn', purchaseBulkReturnCollection, SIMPLE_ITEMS],
+          ['damageReturn', damageReturnCollection, SIMPLE_ITEMS],
+          ['stockAdjustment', stockAdjustmentCollection, SIMPLE_ITEMS],
+          ['salesBulkReturn', salesBulkReturnCollection, SIMPLE_ITEMS],
+          ['salesDamage', salesDamageCollection, SIMPLE_ITEMS],
+          ['sales', salesCollection, SALE_ARRS.filter(([q]) => !q.startsWith('returnHistory'))],
+        ];
+        for (const [label, col, arrs] of ITEMCOMP) {
+          for (const [q, u] of arrs) {
+            await syncSafe(`${label}.${q}.companyContact`, () =>
+              col.updateMany(
+                { [`${q}.company`]: oldName, [`${q}.companyContact`]: oldPhone },
+                { $set: { [`${u}.$[e].company`]: newName, [`${u}.$[e].companyContact`]: newPhone } },
+                { arrayFilters: [{ 'e.company': oldName, 'e.companyContact': oldPhone }] }
+              )
+            );
+          }
+        }
+      }
+
+      // শুধু নাম থাকে এমন জায়গা (একই নামের অন্য company থাকলে ভুল হওয়ার ভয়ে বাদ)
+      if (!sameNameOther && oldName !== newName) {
+        for (const [label, col] of [['stockBatch', stockPurchaseCollection], ['salesDamage', salesDamageCollection]]) {
+          await syncSafe(label, () => col.updateMany({ company: oldName }, { $set: { company: newName } }));
+        }
+        const COMP = [
+          ['sales', salesCollection, SALE_ARRS.filter(([q]) => !q.startsWith('returnHistory'))],
+          ['purchase', purchaseCollection, [['freeItems', 'freeItems'], ['returnItems', 'returnItems'], ['damageItems', 'damageItems'], ['orderSnapshot.freeItems', 'orderSnapshot.freeItems']]],
+          ['salesBulkReturn', salesBulkReturnCollection, SIMPLE_ITEMS],
+          ['salesDamage', salesDamageCollection, SIMPLE_ITEMS],
+          ['damageReturn', damageReturnCollection, SIMPLE_ITEMS],
+        ];
+        for (const [label, col, arrs] of COMP) {
+          for (const [q, u] of arrs) await arrSet(`${label}.${q}.company`, col, q, u, 'company', oldName, 'company', newName);
+        }
+      }
+    };
+
+    const syncCustomerRename = async (cid, oldC, body) => {
+      const oldName = oldC.businessName;
+      const oldPhone = oldC.contactNumber || '';
+      const newName = body.businessName !== undefined ? body.businessName : oldName;
+      const newPhone = body.contactNumber !== undefined ? body.contactNumber : oldPhone;
+      if (oldName === newName && oldPhone === newPhone) return;
+      const idStr = String(cid);
+      const T = [
+        ['sales', salesCollection, 'phone'],
+        ['salesBulkReturn', salesBulkReturnCollection, 'phone'],
+        ['salesDamage', salesDamageCollection, 'phone'],
+        ['salesDue', SalesDuePaymentCollection, 'customerContact'],
+      ];
+      for (const [label, col, pf] of T) {
+        const byName = { customer: oldName, ...phoneOr(pf, oldPhone) };
+        await syncSafe(label, () =>
+          col.updateMany({ $or: [{ customerId: idStr }, byName] }, { $set: { customer: newName, [pf]: newPhone } })
+        );
+      }
+    };
+
+    const syncProductRename = async (pid, oldP, body) => {
+      const oldName = oldP.productName;
+      const newName = body.productName !== undefined ? body.productName : oldName;
+      if (!oldName || oldName === newName) return;
+      const company = oldP.company;
+      const idStr = String(pid);
+
+      await syncSafe('stockBatch', () =>
+        stockPurchaseCollection.updateMany({ productName: oldName, company }, { $set: { productName: newName } })
+      );
+
+      // purchase দিকের docs: company দিয়ে আলাদা করা
+      const PURSIDE = [
+        ['purchase', purchaseCollection, PUR_ARRS],
+        ['purchaseBulkReturn', purchaseBulkReturnCollection, SIMPLE_ITEMS],
+        ['damageReturn', damageReturnCollection, SIMPLE_ITEMS],
+        ['stockAdjustment', stockAdjustmentCollection, SIMPLE_ITEMS],
+      ];
+      for (const [label, col, arrs] of PURSIDE) {
+        for (const [q, u] of arrs) await arrSet(`${label}.${q}.productName`, col, q, u, 'productName', oldName, 'productName', newName, { company });
+      }
+
+      // sales দিকের docs: productId অথবা company মিললে
+      const elemCond = { 'e.productName': oldName, $or: [{ 'e.productId': idStr }, { 'e.company': company }] };
+      const SALESIDE = [
+        ['sales', salesCollection, SALE_ARRS],
+        ['salesBulkReturn', salesBulkReturnCollection, SIMPLE_ITEMS],
+        ['salesDamage', salesDamageCollection, SIMPLE_ITEMS],
+      ];
+      for (const [label, col, arrs] of SALESIDE) {
+        for (const [q, u] of arrs) await arrSet(`${label}.${q}.productName`, col, q, u, 'productName', oldName, 'productName', newName, null, elemCond);
+      }
+    };
+
+    // ===== User Rename Sync (v1.13b): staff এর নাম / role বদলালে পুরনো record এও বদলে যায় =====
+    const syncUserRename = async (oldU, newDoc) => {
+      const oldName = oldU.name;
+      const newName = newDoc.name !== undefined ? newDoc.name : oldName;
+      const oldRole = oldU.role;
+      const newRole = newDoc.role !== undefined ? newDoc.role : oldRole;
+      if (oldName === newName && oldRole === newRole && (newDoc.phone === undefined || String(newDoc.phone || '') === String(oldU.phone || ''))) return;
+      const id = String(oldU._id);
+
+      // sales: SR / Delivered By / Created By
+      await syncSafe('sales.sr', () => salesCollection.updateMany({ srId: id }, { $set: { sr: newName } }));
+      await syncSafe('sales.deliveredBy', () => salesCollection.updateMany({ deliveredById: id }, { $set: { deliveredBy: newName } }));
+      await syncSafe('sales.createdBy', () =>
+        salesCollection.updateMany({ createdById: id }, { $set: { createdBy: newName, createdByRole: newRole } })
+      );
+      // sales return এর Collected By
+      await syncSafe('sales.returnHistory.collectedBy', () =>
+        salesCollection.updateMany(
+          { 'returnHistory.collectedById': id },
+          { $set: { 'returnHistory.$[r].collectedBy': newName, 'returnHistory.$[r].collectedByRole': newRole } },
+          { arrayFilters: [{ 'r.collectedById': id }] }
+        )
+      );
+      // bulk return / damage এর Collected By
+      for (const [label, col] of [['salesBulkReturn', salesBulkReturnCollection], ['salesDamage', salesDamageCollection]]) {
+        await syncSafe(`${label}.collectedBy`, () => col.updateMany({ collectedById: id }, { $set: { collectedBy: newName } }));
+      }
+      // sales due payment
+      await syncSafe('salesDue.sr', () => SalesDuePaymentCollection.updateMany({ srId: id }, { $set: { sr: newName } }));
+      await syncSafe('salesDue.deliveredBy', () => SalesDuePaymentCollection.updateMany({ deliveredById: id }, { $set: { deliveredBy: newName } }));
+      await syncSafe('salesDue.collectedBy', () => SalesDuePaymentCollection.updateMany({ collectedById: id }, { $set: { collectedBy: newName, collectedByRole: newRole } }));
+      // SR target
+      await syncSafe('srTarget', () => SalesSrTargetCollection.updateMany({ srId: id }, { $set: { sr: newName } }));
+
+      await syncSafe('routeExpense.deliveredById', () =>
+        routeExpenseCollection.updateMany({ deliveredById: id }, { $set: { deliveredBy: newName, deliveredByPhone: newDoc.phone !== undefined ? newDoc.phone : (oldU.phone || '') } })
+      );
+      // route expense (এখানে id নেই, শুধু নাম; একই নামের অন্য user থাকলে বাদ)
+      if (oldName !== newName) {
+        const sameNameOther = (await userCollection.countDocuments({ _id: { $ne: oldU._id }, name: oldName })) > 0;
+        if (!sameNameOther) {
+          await syncSafe('routeExpense.deliveredBy', () =>
+            routeExpenseCollection.updateMany({ deliveredBy: oldName }, { $set: { deliveredBy: newName } })
+          );
+        }
+      }
+    };
+
+    // ===== Master Rename Sync (v1.13cf): route / category / unit / role / address / sku বদলালে পুরনো record এও বদলে যায় =====
+    const syncRouteRename = async (oldName, newName) => {
+      if (!oldName || oldName === newName) return;
+      await syncSafe('customer.route', () => customerCollection.updateMany({ route: oldName }, { $set: { route: newName } }));
+      await syncSafe('sales.route', () => salesCollection.updateMany({ route: oldName }, { $set: { route: newName } }));
+      await syncSafe('routeExpense.routeName', () => routeExpenseCollection.updateMany({ routeName: oldName }, { $set: { routeName: newName } }));
+      await syncSafe('feature.orderSaveRoute', () => featureCollection.updateMany({ key: 'orderSaveRoute', value: oldName }, { $set: { value: newName } }));
+    };
+
+    const syncCategoryRename = async (oldName, newName) => {
+      if (!oldName || oldName === newName) return;
+      const cols = [
+        ['product', productCollection], ['purchase', purchaseCollection], ['purchaseBulkReturn', purchaseBulkReturnCollection],
+        ['damageReturn', damageReturnCollection], ['stockAdjustment', stockAdjustmentCollection],
+        ['sales', salesCollection], ['salesBulkReturn', salesBulkReturnCollection], ['salesDamage', salesDamageCollection],
+      ];
+      for (const [label, col] of cols) {
+        await syncSafe(`${label}.category`, () => col.updateMany({ category: oldName }, { $set: { category: newName } }));
+      }
+    };
+
+    const syncUnitRename = async (oldName, newName) => {
+      if (!oldName || oldName === newName) return;
+      for (const f of ['unit', 'parentUnit', 'subUnit']) {
+        await syncSafe(`product.${f}`, () => productCollection.updateMany({ [f]: oldName }, { $set: { [f]: newName } }));
+      }
+      for (const f of ['unit', 'subUnit']) {
+        await syncSafe(`stockBatch.${f}`, () => stockPurchaseCollection.updateMany({ [f]: oldName }, { $set: { [f]: newName } }));
+      }
+      const cols = [
+        ['purchase', purchaseCollection, PUR_ARRS], ['sales', salesCollection, SALE_ARRS],
+        ['purchaseBulkReturn', purchaseBulkReturnCollection, SIMPLE_ITEMS], ['damageReturn', damageReturnCollection, SIMPLE_ITEMS],
+        ['stockAdjustment', stockAdjustmentCollection, SIMPLE_ITEMS], ['salesBulkReturn', salesBulkReturnCollection, SIMPLE_ITEMS],
+        ['salesDamage', salesDamageCollection, SIMPLE_ITEMS],
+      ];
+      for (const [label, col, arrs] of cols) {
+        for (const [q, u] of arrs) {
+          for (const f of ['unit', 'subUnit']) {
+            await arrSet(`${label}.${q}.${f}`, col, q, u, f, oldName, f, newName);
+          }
+        }
+      }
+    };
+
+    // company এর address বদলালে (rename এর পরে চলে, তাই নতুন নাম + ফোন দিয়ে মেলে)
+    const syncCompanyAddress = async (oldC, body) => {
+      if (body.address === undefined || String(body.address || '') === String(oldC.address || '')) return;
+      const name = body.businessName !== undefined ? body.businessName : oldC.businessName;
+      const phone = body.contactNumber !== undefined ? body.contactNumber : (oldC.contactNumber || '');
+      const cols = [
+        ['purchase', purchaseCollection], ['purchaseBulkReturn', purchaseBulkReturnCollection],
+        ['damageReturn', damageReturnCollection], ['stockAdjustment', stockAdjustmentCollection],
+      ];
+      for (const [label, col] of cols) {
+        await syncSafe(`${label}.address`, () => col.updateMany({ company: name, ...phoneOr('phone', phone) }, { $set: { address: body.address } }));
+      }
+    };
+
+    // customer এর address বদলালে (customerId অথবা নাম + ফোন দিয়ে মেলে)
+    const syncCustomerAddress = async (cid, oldC, body) => {
+      if (body.address === undefined || String(body.address || '') === String(oldC.address || '')) return;
+      const idStr = String(cid);
+      const name = body.businessName !== undefined ? body.businessName : oldC.businessName;
+      const phone = body.contactNumber !== undefined ? body.contactNumber : (oldC.contactNumber || '');
+      const cols = [['sales', salesCollection], ['salesBulkReturn', salesBulkReturnCollection], ['salesDamage', salesDamageCollection]];
+      for (const [label, col] of cols) {
+        await syncSafe(`${label}.address`, () =>
+          col.updateMany({ $or: [{ customerId: idStr }, { customer: name, ...phoneOr('phone', phone) }] }, { $set: { address: body.address } })
+        );
+      }
+    };
+
+    // product এর SKU বদলালে item এ SKU থাকলে (productId মিলিয়ে)
+    const syncProductSku = async (pid, oldP, body) => {
+      if (body.sku === undefined || String(body.sku || '') === String(oldP.sku || '')) return;
+      const idStr = String(pid);
+      const cols = [
+        ['purchase', purchaseCollection, PUR_ARRS], ['sales', salesCollection, SALE_ARRS],
+        ['purchaseBulkReturn', purchaseBulkReturnCollection, SIMPLE_ITEMS], ['damageReturn', damageReturnCollection, SIMPLE_ITEMS],
+        ['stockAdjustment', stockAdjustmentCollection, SIMPLE_ITEMS], ['salesBulkReturn', salesBulkReturnCollection, SIMPLE_ITEMS],
+        ['salesDamage', salesDamageCollection, SIMPLE_ITEMS],
+      ];
+      for (const [label, col, arrs] of cols) {
+        for (const [q, u] of arrs) {
+          await arrSet(`${label}.${q}.sku`, col, q, u, 'productId', idStr, 'sku', body.sku, null, { 'e.productId': idStr, 'e.sku': { $exists: true } });
+        }
+      }
+    };
+
     // Company related APIs
 
     // Get all companies
@@ -2617,6 +3421,9 @@ async function run() {
     // Post a new company
     app.post('/company', async (req, res) => {
       const item = req.body;
+      const dupC = await partyDup(companyCollection, item, null);
+      if (dupC) return res.status(400).send({ message: dupMsg(dupC) });
+      if (await needPhone(companyCollection, 'businessName', 'contactNumber', item, null)) return res.status(400).send({ message: PHONE_NEED_MSG });
       const result = await companyCollection.insertOne(item);
       res.send(result);
     });
@@ -2627,6 +3434,12 @@ async function run() {
         const { id } = req.params;
         const { _id: _ignoreId, createdAt: _ignoreCreated, ...updatedData } = req.body;
 
+        const oldCompany = await companyCollection.findOne({ _id: new ObjectId(id) });
+        if (oldCompany) {
+          const dupC2 = await partyDup(companyCollection, { ...oldCompany, ...updatedData }, id);
+          if (dupC2) return res.status(400).json({ message: dupMsg(dupC2) });
+          if (await needPhone(companyCollection, 'businessName', 'contactNumber', { ...oldCompany, ...updatedData }, id)) return res.status(400).json({ message: PHONE_NEED_MSG });
+        }
         const result = await companyCollection.updateOne(
           { _id: new ObjectId(id) },
           { $set: updatedData }
@@ -2636,6 +3449,8 @@ async function run() {
           return res.status(404).json({ error: 'Company record not found' });
         }
 
+        if (oldCompany) await syncCompanyRename(id, oldCompany, updatedData);
+        if (oldCompany) await syncCompanyAddress(oldCompany, updatedData);
         res.status(200).json({ message: 'Company updated successfully' });
       } catch (error) {
         console.error('Error updating company:', error);
@@ -2647,6 +3462,8 @@ async function run() {
     app.delete('/company/:id', async (req, res) => {
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
+      const delCo = await companyCollection.findOne(query);
+      // (v1.13ax) owner: ব্যবহার হলেও company delete করা যাবে
       const result = await companyCollection.deleteOne(query);
       res.send(result);
     });
@@ -2772,6 +3589,9 @@ async function run() {
         sr: item.sr || '',
         deliveredById: item.deliveredById || '',
         deliveredBy: item.deliveredBy || '',
+        collectedByRole: String(item.collectedByRole || '').slice(0, 50),
+        collectedById: String(item.collectedById || ''),
+        collectedBy: String(item.collectedBy || '').slice(0, 100),
         date: item.date, // YYYY-MM-DD
         paymentMethod: item.paymentMethod,
         paymentAccount: item.paymentAccount,
@@ -2910,6 +3730,7 @@ async function run() {
     app.post('/product', async (req, res) => {
       const item = req.body;
       const dupKey = `pr:${tenantStore.getStore()?.dbName}:${String(item.productName || '').trim().toLowerCase()}|${String(item.company || '').trim().toLowerCase()}`;
+      if (await productDup(item, null)) return res.status(400).send({ message: dupMsg('product (একই নাম ও company)') });
       if (recentKeys.has(dupKey)) return res.send({ acknowledged: true, duplicate: true });
       recentKeys.add(dupKey);
       setTimeout(() => recentKeys.delete(dupKey), 5000);
@@ -2922,6 +3743,8 @@ async function run() {
     app.delete('/product/:id', async (req, res) => {
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
+      const delP = await productCollection.findOne(query);
+      // (v1.13ax) owner: ব্যবহার হলেও product delete করা যাবে
       const result = await productCollection.deleteOne(query);
       res.send(result);
     });
@@ -2939,9 +3762,20 @@ async function run() {
 
       const filter = { _id: new ObjectId(id) };
       const updateDoc = { $set: updatedProduct };
+      if (updatedProduct.parentUnitUse === false) {
+        updateDoc.$unset = { parentUnit: '', parentQty: '', subUnit: '', subUnitQty: '', freeProductSubQty: '' };
+      } else if (updatedProduct.parentUnitUse === true) {
+        updateDoc.$unset = { unit: '' };
+      }
 
       try {
+        const oldProduct = await productCollection.findOne(filter);
+        if (oldProduct && (await productDup({ ...oldProduct, ...updatedProduct }, id))) {
+          return res.status(400).send({ message: dupMsg('product (একই নাম ও company)') });
+        }
         const result = await productCollection.updateOne(filter, updateDoc);
+        if (oldProduct) await syncProductRename(id, oldProduct, updatedProduct);
+        if (oldProduct) await syncProductSku(id, oldProduct, updatedProduct);
         res.send(result);
       } catch (error) {
         console.error('Error updating product:', error);
@@ -2966,6 +3800,9 @@ async function run() {
     // Post a new customer
     app.post('/customer', async (req, res) => {
       const item = req.body;
+      const dupCu = await partyDup(customerCollection, item, null);
+      if (dupCu) return res.status(400).send({ message: dupMsg(dupCu) });
+      if (await needPhone(customerCollection, 'businessName', 'contactNumber', item, null)) return res.status(400).send({ message: PHONE_NEED_MSG });
       const result = await customerCollection.insertOne(item);
       res.send(result);
     });
@@ -2976,6 +3813,12 @@ async function run() {
         const { id } = req.params;
         const { _id: _ignoreId, createdAt: _ignoreCreated, ...updatedData } = req.body;
 
+        const oldCustomer = await customerCollection.findOne({ _id: new ObjectId(id) });
+        if (oldCustomer) {
+          const dupCu2 = await partyDup(customerCollection, { ...oldCustomer, ...updatedData }, id);
+          if (dupCu2) return res.status(400).json({ message: dupMsg(dupCu2) });
+          if (await needPhone(customerCollection, 'businessName', 'contactNumber', { ...oldCustomer, ...updatedData }, id)) return res.status(400).json({ message: PHONE_NEED_MSG });
+        }
         const result = await customerCollection.updateOne(
           { _id: new ObjectId(id) },
           { $set: updatedData }
@@ -2985,6 +3828,8 @@ async function run() {
           return res.status(404).json({ error: 'Customer record not found' });
         }
 
+        if (oldCustomer) await syncCustomerRename(id, oldCustomer, updatedData);
+        if (oldCustomer) await syncCustomerAddress(id, oldCustomer, updatedData);
         res.status(200).json({ message: 'Customer updated successfully' });
       } catch (error) {
         console.error('Error updating customer:', error);
@@ -2996,6 +3841,8 @@ async function run() {
     app.delete('/customer/:id', async (req, res) => {
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
+      const delCu = await customerCollection.findOne(query);
+      // (v1.13ax) owner: ব্যবহার হলেও customer delete করা যাবে
       const result = await customerCollection.deleteOne(query);
       res.send(result);
     });
@@ -3014,7 +3861,7 @@ async function run() {
 
         res.send(result);
       } catch (error) {
-        res.status(500).send({ message: "Error fetching units", error });
+        res.status(500).send({ message: "Error fetching units" });
       }
     });
 
@@ -3024,6 +3871,7 @@ async function run() {
         const item = req.body;
 
         // সবচেয়ে বড় order ভ্যালু বের করে তার সাথে ১ যোগ করা, যাতে নতুনটি সবার উপরে থাকে
+        if (await nameDup(unitCollection, item.name, null)) return res.status(400).send({ message: dupMsg('unit') });
         const lastUnit = await unitCollection.findOne({}, { sort: { order: -1 } });
         const nextOrder = lastUnit ? (lastUnit.order + 1) : 1;
 
@@ -3045,7 +3893,7 @@ async function run() {
         const result = await unitCollection.insertOne(newUnit);
         res.send(result);
       } catch (error) {
-        res.status(500).send({ message: "Error adding unit", error });
+        res.status(500).send({ message: "Error adding unit" });
       }
     });
 
@@ -3055,6 +3903,10 @@ async function run() {
         const { id } = req.params;
         const { _id: _ignoreId, createdAt: _ignoreCreated, order: _ignoreOrder, ...updatedData } = req.body;
 
+        if (updatedData.name !== undefined && (await nameDup(unitCollection, updatedData.name, id))) {
+          return res.status(400).json({ message: dupMsg('unit') });
+        }
+        const oldUnit = await unitCollection.findOne({ _id: new ObjectId(id) });
         const result = await unitCollection.updateOne(
           { _id: new ObjectId(id) },
           { $set: updatedData }
@@ -3064,6 +3916,7 @@ async function run() {
           return res.status(404).json({ error: 'Unit record not found' });
         }
 
+        if (oldUnit && updatedData.name !== undefined) await syncUnitRename(oldUnit.name, updatedData.name);
         res.status(200).json({ message: 'Unit updated successfully' });
       } catch (error) {
         console.error('Error updating unit:', error);
@@ -3076,10 +3929,12 @@ async function run() {
       try {
         const id = req.params.id;
         const query = { _id: new ObjectId(id) };
+        const delU = await unitCollection.findOne(query);
+        // (v1.13ay) owner: ব্যবহার হলেও unit delete করা যাবে
         const result = await unitCollection.deleteOne(query);
         res.send(result);
       } catch (error) {
-        res.status(500).send({ message: "Error deleting unit", error });
+        res.status(500).send({ message: "Error deleting unit" });
       }
     });
 
@@ -3098,7 +3953,7 @@ async function run() {
 
         res.send(result);
       } catch (error) {
-        res.status(500).send({ message: "Error fetching routes", error });
+        res.status(500).send({ message: "Error fetching routes" });
       }
     });
 
@@ -3137,7 +3992,7 @@ async function run() {
         const result = await routeCollection.insertOne(newroute);
         res.send(result);
       } catch (error) {
-        res.status(500).send({ message: "Error adding route", error });
+        res.status(500).send({ message: "Error adding route" });
       }
     });
 
@@ -3159,6 +4014,7 @@ async function run() {
           }
         }
 
+        const oldRoute = await routeCollection.findOne({ _id: new ObjectId(id) });
         const result = await routeCollection.updateOne(
           { _id: new ObjectId(id) },
           { $set: updatedData, $unset: { code: "" } }
@@ -3168,6 +4024,7 @@ async function run() {
           return res.status(404).json({ error: 'Route record not found' });
         }
 
+        if (oldRoute && updatedData.name !== undefined) await syncRouteRename(oldRoute.name, updatedData.name);
         res.status(200).json({ message: 'Route updated successfully' });
       } catch (error) {
         console.error('Error updating route:', error);
@@ -3180,10 +4037,12 @@ async function run() {
       try {
         const id = req.params.id;
         const query = { _id: new ObjectId(id) };
+        const delR = await routeCollection.findOne(query);
+        // (v1.13ay) owner: ব্যবহার হলেও route delete করা যাবে
         const result = await routeCollection.deleteOne(query);
         res.send(result);
       } catch (error) {
-        res.status(500).send({ message: "Error deleting route", error });
+        res.status(500).send({ message: "Error deleting route" });
       }
     });
 
@@ -3201,7 +4060,7 @@ async function run() {
 
         res.send(result);
       } catch (error) {
-        res.status(500).send({ message: "Error fetching categories", error });
+        res.status(500).send({ message: "Error fetching categories" });
       }
     });
 
@@ -3211,6 +4070,7 @@ async function run() {
         const item = req.body;
 
         // সবচেয়ে বড় order ভ্যালু বের করে তার সাথে ১ যোগ করা, যাতে নতুনটি সবার উপরে থাকে
+        if (await nameDup(categoryCollection, item.name, null)) return res.status(400).send({ message: dupMsg('category') });
         const lastCategory = await categoryCollection.findOne({}, { sort: { order: -1 } });
         const nextOrder = lastCategory ? (lastCategory.order + 1) : 1;
 
@@ -3228,7 +4088,7 @@ async function run() {
         const result = await categoryCollection.insertOne(newCategory);
         res.send(result);
       } catch (error) {
-        res.status(500).send({ message: "Error adding category", error });
+        res.status(500).send({ message: "Error adding category" });
       }
     });
 
@@ -3238,6 +4098,10 @@ async function run() {
         const { id } = req.params;
         const { _id: _ignoreId, createdAt: _ignoreCreated, order: _ignoreOrder, ...updatedData } = req.body;
 
+        if (updatedData.name !== undefined && (await nameDup(categoryCollection, updatedData.name, id))) {
+          return res.status(400).json({ message: dupMsg('category') });
+        }
+        const oldCat = await categoryCollection.findOne({ _id: new ObjectId(id) });
         const result = await categoryCollection.updateOne(
           { _id: new ObjectId(id) },
           { $set: updatedData }
@@ -3247,6 +4111,7 @@ async function run() {
           return res.status(404).json({ error: 'Category record not found' });
         }
 
+        if (oldCat && updatedData.name !== undefined) await syncCategoryRename(oldCat.name, updatedData.name);
         res.status(200).json({ message: 'Category updated successfully' });
       } catch (error) {
         console.error('Error updating category:', error);
@@ -3259,10 +4124,12 @@ async function run() {
       try {
         const id = req.params.id;
         const query = { _id: new ObjectId(id) };
+        const delCat = await categoryCollection.findOne(query);
+        // (v1.13ay) owner: ব্যবহার হলেও category delete করা যাবে
         const result = await categoryCollection.deleteOne(query);
         res.send(result);
       } catch (error) {
-        res.status(500).send({ message: "Error deleting category", error });
+        res.status(500).send({ message: "Error deleting category" });
       }
     });
 
@@ -3327,7 +4194,94 @@ async function run() {
       res.send(result);
     });
 
+    // damage stock = damage IN (Delivered sales damageItems + sales-damage) - OUT (received purchase damageItems + damage-return), name|company, invoice FIFO
+    const damageReturnShort = async (items = [], excludeId = null) => {
+      const num = (v) => Number(v) || 0;
+      const key = (n, c, p) => `${String(n || '').trim().toLowerCase()}|${String(c || '').trim().toLowerCase()}|${String(p || '').trim().toLowerCase()}`;
+      const [sales, dmg, purchases, rets] = await Promise.all([
+        salesCollection.find({ status: 'Delivered', 'damageItems.0': { $exists: true } }).toArray(),
+        salesDamageCollection.find().toArray(),
+        purchaseCollection.find({ 'damageItems.0': { $exists: true } }).toArray(),
+        damageReturnCollection.find().toArray(),
+      ]);
+      const invs = [];
+      sales.forEach((s) => invs.push({ ts: Date.parse(s.damageAt || s.createdAt) || 0, items: s.damageItems || [] }));
+      dmg.forEach((d) => invs.push({ ts: Date.parse(d.createdAt) || 0, items: d.items || [] }));
+      invs.sort((a, b) => a.ts - b.ts);
+      const lineMap = new Map();
+      invs.forEach((inv) => {
+        const m = new Map();
+        inv.items.forEach((it) => {
+          const k = key(it.productName, it.company, it.companyContact);
+          if (!m.has(k)) m.set(k, { ts: inv.ts, main: 0, free: 0, retMain: 0, retFree: 0 });
+          const l = m.get(k);
+          l.main += num(it.totalQty);
+          l.free += num(it.freeQty);
+        });
+        m.forEach((l, k) => {
+          if (!lineMap.has(k)) lineMap.set(k, []);
+          lineMap.get(k).push(l);
+        });
+      });
+      const evs = [];
+      purchases.forEach((p) => {
+        if (!(p.receiveStatus === 'Received' || p.receiveStatus === 'Yes')) return;
+        evs.push({ ts: Date.parse(p.damageAt || p.createdAt) || 0, items: p.damageItems || [] });
+      });
+      rets.forEach((r) => {
+        if (excludeId && String(r._id) === String(excludeId)) return;
+        evs.push({ ts: Date.parse(r.createdAt) || 0, items: r.items || [] });
+      });
+      evs.sort((a, b) => a.ts - b.ts);
+      evs.forEach((ev) =>
+        ev.items.forEach((it) => {
+          let m = num(it.totalQty) - num(it.mainFromFree) + num(it.freeFromMain);
+          let f = num(it.freeQty) - num(it.freeFromMain) + num(it.mainFromFree);
+          for (const l of lineMap.get(key(it.productName, it.company, it.companyContact)) || []) {
+            if (m <= 0 && f <= 0) break;
+            if (ev.ts && l.ts > ev.ts) continue;
+            const tm = Math.max(Math.min(m, l.main - l.retMain), 0);
+            const tf = Math.max(Math.min(f, l.free - l.retFree), 0);
+            l.retMain += tm;
+            l.retFree += tf;
+            m -= tm;
+            f -= tf;
+          }
+        })
+      );
+      const need = new Map();
+      (items || []).forEach((it) => {
+        const k = key(it.productName, it.company, it.companyContact);
+        const n = need.get(k) || { name: it.productName, main: 0, free: 0, bm: false, bf: false };
+        n.main += num(it.totalQty);
+        n.free += num(it.freeQty);
+        if (it.borrowMain === true) n.bm = true;
+        if (it.borrowFree === true) n.bf = true;
+        need.set(k, n);
+      });
+      const shortages = [];
+      for (const [k, n] of need) {
+        let paid = 0;
+        let free = 0;
+        (lineMap.get(k) || []).forEach((l) => {
+          paid += Math.max(l.main - l.retMain, 0);
+          free += Math.max(l.free - l.retFree, 0);
+        });
+        const mainShort = Math.max(n.main - paid, 0);
+        const freeShort = Math.max(n.free - free, 0);
+        if (mainShort > 0 && (!n.bm || Math.max(free - n.free, 0) < mainShort)) {
+          shortages.push({ productName: `${n.name} (Main)`, need: n.main, available: paid });
+        }
+        if (freeShort > 0 && (!n.bf || Math.max(paid - n.main, 0) < freeShort)) {
+          shortages.push({ productName: `${n.name} (Free)`, need: n.free, available: free });
+        }
+      }
+      return shortages;
+    };
+
     app.post('/damage-return', async (req, res) => {
+      const dShort = await damageReturnShort(req.body?.items, null);
+      if (dShort.length > 0) return res.status(400).send({ message: 'Damage stock এ পণ্য নেই!', shortages: dShort });
       const item = req.body;
       item.createdAt = new Date().toISOString();
       if (item.payment && Number(item.payment.amount) > 0) {
@@ -3341,6 +4295,8 @@ async function run() {
     });
 
     app.put('/damage-return/:id', async (req, res) => {
+      const dShort = await damageReturnShort(req.body?.items, req.params.id);
+      if (dShort.length > 0) return res.status(400).send({ message: 'Damage stock এ পণ্য নেই!', shortages: dShort });
       const { _id: _ignoreId, ...updatedData } = req.body;
       if (updatedData.payment && Number(updatedData.payment.amount) > 0) {
         updatedData.status = 'Approved';
@@ -3618,6 +4574,18 @@ async function run() {
     app.delete('/sales-bulk-return/:id', async (req, res) => {
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
+      const oldBulk = await salesBulkReturnCollection.findOne(query);
+      if (oldBulk && oldBulk.fromSales && oldBulk.saleId && ObjectId.isValid(oldBulk.saleId)) {
+        const sq = { _id: new ObjectId(oldBulk.saleId) };
+        const sl = await salesCollection.findOne(sq);
+        if (sl) {
+          const retAdj = toNum(sl.returnAdjustmentAmount);
+          await salesCollection.updateOne(sq, {
+            $set: { returnItems: [], payableAmount: Math.round((toNum(sl.payableAmount) + retAdj) * 100) / 100 },
+            $unset: { returnAdjustmentAmount: '' },
+          });
+        }
+      }
       const result = await salesBulkReturnCollection.deleteOne(query);
       res.send(result);
     });
@@ -3652,7 +4620,7 @@ async function run() {
       const allocations = [];
       for (const [pid, n] of need) {
         let list = pools.filter((x) => String(x.b.productId) === pid);
-        if (!list.length) list = pools.filter((x) => x.b.productName === n.name);
+        // same-name product মেশা এড়াতে শুধু productId দিয়ে খোঁজা হয় (নামের fallback বন্ধ)
         list = list.slice().reverse(); // notun batch age
         if (!list.length) continue;
 
@@ -3718,7 +4686,7 @@ async function run() {
 
       for (const [pid, n] of need) {
         let list = pools.filter((x) => String(x.b.productId) === pid);
-        if (!list.length) list = pools.filter((x) => x.b.productName === n.name);
+        // same-name product মেশা এড়াতে শুধু productId দিয়ে খোঁজা হয় (নামের fallback বন্ধ)
         const totalPaid = list.reduce((s, x) => s + x.paid, 0);
         const totalFree = list.reduce((s, x) => s + x.free, 0);
 
@@ -3854,7 +4822,7 @@ async function run() {
 
       for (const [pid, n] of need) {
         let list = pools.filter((x) => String(x.b.productId) === pid);
-        if (!list.length) list = pools.filter((x) => x.b.productName === n.name);
+        // same-name product মেশা এড়াতে শুধু productId দিয়ে খোঁজা হয় (নামের fallback বন্ধ)
         const totalPaid = list.reduce((s, x) => s + x.paid, 0);
         const totalFree = list.reduce((s, x) => s + x.free, 0);
 
@@ -3908,7 +4876,7 @@ async function run() {
 
       for (const [pid, n] of need) {
         let list = pools.filter((x) => String(x.b.productId) === pid);
-        if (!list.length) list = pools.filter((x) => x.b.productName === n.name);
+        // same-name product মেশা এড়াতে শুধু productId দিয়ে খোঁজা হয় (নামের fallback বন্ধ)
         const totalPaid = list.reduce((s, x) => s + x.paid, 0);
         const totalFree = list.reduce((s, x) => s + x.free, 0);
 
@@ -4043,6 +5011,18 @@ async function run() {
     app.delete('/purchase-bulk-return/:id', async (req, res) => {
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
+      const oldBulk = await purchaseBulkReturnCollection.findOne(query);
+      if (oldBulk && oldBulk.fromPurchase && oldBulk.purchaseId && ObjectId.isValid(oldBulk.purchaseId)) {
+        const pq = { _id: new ObjectId(oldBulk.purchaseId) };
+        const pur = await purchaseCollection.findOne(pq);
+        if (pur) {
+          const retAdj = toNum(pur.returnAdjustmentAmount);
+          await purchaseCollection.updateOne(pq, {
+            $set: { returnItems: [], payableAmount: Math.round((toNum(pur.payableAmount) + retAdj) * 100) / 100 },
+            $unset: { returnAdjustmentAmount: '' },
+          });
+        }
+      }
       const result = await purchaseBulkReturnCollection.deleteOne(query);
       res.send(result);
     });
@@ -4138,6 +5118,48 @@ async function run() {
       res.send(result);
     });
 
+    // একটা purchase return Approve (শুধু ওই entry, অন্যগুলো ছোঁয়া হয় না)
+    app.patch('/purchase/:id/return/:returnId/approve', async (req, res) => {
+      const { id, returnId } = req.params;
+      if (!ObjectId.isValid(id)) return res.status(404).send({ message: 'Purchase not found' });
+      const result = await purchaseCollection.updateOne(
+        { _id: new ObjectId(id), returnHistory: { $elemMatch: { returnId, status: 'Pending' } } },
+        { $set: { 'returnHistory.$.status': 'Approved', 'returnHistory.$.approvedAt': new Date().toISOString() } }
+      );
+      res.send(result);
+    });
+
+    // একটা purchase return delete (শুধু ওই entry)
+    app.delete('/purchase/:id/return/:returnId', async (req, res) => {
+      const { id, returnId } = req.params;
+      if (!ObjectId.isValid(id)) return res.status(404).send({ message: 'Purchase not found' });
+      const result = await purchaseCollection.updateOne(
+        { _id: new ObjectId(id), 'returnHistory.returnId': returnId },
+        { $pull: { returnHistory: { returnId } } }
+      );
+      if (result.modifiedCount === 0) return res.status(404).send({ message: 'Return not found' });
+      res.send(result);
+    });
+
+    // একটা sales return delete (stock ঠিক করে, শুধু ওই entry)
+    app.delete('/sales/:id/return/:returnId', async (req, res) => {
+      const { id, returnId } = req.params;
+      if (!ObjectId.isValid(id)) return res.status(404).send({ message: 'Order not found' });
+      const existing = await salesCollection.findOne({ _id: new ObjectId(id) });
+      if (!existing) return res.status(404).send({ message: 'Order not found' });
+      const hist = existing.returnHistory || [];
+      if (!hist.some((r) => String(r.returnId) === String(returnId))) {
+        return res.status(404).send({ message: 'Return not found' });
+      }
+      const newHist = hist.filter((r) => String(r.returnId) !== String(returnId));
+      const setDoc = { returnHistory: newHist };
+      if ((existing.stockAllocations || []).length > 0) {
+        setDoc.stockAllocations = await adjustReturnStock(existing, newHist);
+      }
+      const result = await salesCollection.updateOne({ _id: existing._id }, { $set: setDoc });
+      res.send(result);
+    });
+
     const recentKeys = new Set();
     app.post('/purchase', async (req, res) => {
       const item = req.body;
@@ -4158,6 +5180,17 @@ async function run() {
     app.delete('/purchase/:id', async (req, res) => {
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
+      const delPur = await purchaseCollection.findOne(query);
+      if (delPur) {
+        const why = await purchaseLocked(delPur);
+        if (why) {
+          return res.status(400).send({
+            message: why === 'return'
+              ? 'এই purchase এ return আছে, তাই delete করা যাবে না!'
+              : 'এই purchase এর পণ্য বিক্রি / return / damage / adjustment এ গেছে, তাই delete করা যাবে না!',
+          });
+        }
+      }
       const result = await purchaseCollection.deleteOne(query);
 
       // purchase delete hole tar stock-purchase batch gulo o delete hobe
@@ -4189,6 +5222,25 @@ async function run() {
         updatedData.returnHistory = stampReturns(updatedData.returnHistory, oldPurchase?.returnHistory, true);
       }
       const wasReceived = oldPurchase?.receiveStatus === 'Received' || oldPurchase?.receiveStatus === 'Yes';
+
+      // purchase return এ বাড়তি qty ফেরত দেওয়া যাবে না (server এ stock যাচাই)
+      if (oldPurchase && Array.isArray(updatedData.returnHistory)) {
+        const pools = await loadStockPools();
+        const newP = { returnHistory: updatedData.returnHistory };
+        const shortages = [];
+        pools.forEach((x) => {
+          if (String(x.b.purchaseId) !== String(id)) return;
+          const o = getBatchReturnedSplit(x.b, oldPurchase);
+          const n = getBatchReturnedSplit(x.b, newP);
+          if (n.paid > o.paid && x.paid + o.paid - n.paid < 0) {
+            shortages.push({ productName: `${x.b.productName} (Main)`, need: n.paid - o.paid, available: x.paid });
+          }
+          if (n.free > o.free && x.free + o.free - n.free < 0) {
+            shortages.push({ productName: `${x.b.productName} (Free)`, need: n.free - o.free, available: x.free });
+          }
+        });
+        if (shortages.length > 0) return res.status(400).send({ message: 'স্টকে পণ্য নেই! (বাড়তি return দেওয়া যাবে না)', shortages });
+      }
 
       // damageItems notun add/change hole exact time (damageAt) boshiye dey
       if (Array.isArray(updatedData.damageItems) && updatedData.damageItems.length > 0) {
@@ -4289,6 +5341,7 @@ async function run() {
               purchaseId: id,
               invoiceNo: purchase.invoiceNo,
               company: purchase.company,
+              companyContact: purchase.phone || '',
               purchaseDate: purchase.purchaseDate,
               receiveDate: purchase.receiveDate,
               createdAt: new Date(),
@@ -4387,6 +5440,8 @@ async function run() {
           const bulkItems = retItems.map((it) => ({
             productId: it.productId,
             productName: it.productName,
+            company: it.company || p.company,
+            companyContact: it.companyContact || p.phone || '',
             buyPrice: toNum(it.buyPrice),
             sellPrice: 0,
             unit: it.unit,
@@ -4617,7 +5672,7 @@ async function run() {
 
       for (const [pid, n] of need) {
         const list = pools.filter(
-          (x) => String(x.b.productId) === pid || x.b.productName === n.productName
+          (x) => String(x.b.productId) === pid
         );
         const totalPaid = list.reduce((s, x) => s + x.paid, 0);
         const totalFree = list.reduce((s, x) => s + x.free, 0);
@@ -4756,7 +5811,7 @@ async function run() {
 
       for (const [pid, n] of need) {
         const list = pools.filter(
-          (x) => String(x.b.productId) === pid || x.b.productName === n.productName
+          (x) => String(x.b.productId) === pid
         );
         const totalPaid = list.reduce((s, x) => s + x.paid, 0);
         const totalFree = list.reduce((s, x) => s + x.free, 0);
@@ -4987,6 +6042,34 @@ async function run() {
 
     // sales related api
 
+    // SR এর assign করা company ছাড়া অন্য company এর product দিয়ে order কাটা যাবে না
+    const normTxt = (v) => String(v || '').trim().toLowerCase();
+    const checkSrCompanies = async (srId, items = [], oldItems = []) => {
+      if (!srId || !ObjectId.isValid(String(srId))) return null;
+      const sr = await userCollection.findOne({ _id: new ObjectId(String(srId)) }, { projection: { assignedCompanies: 1, name: 1 } });
+      if (!sr) return null;
+      const oldNames = new Set((oldItems || []).map((i) => normTxt(i.productName)));
+      const check = (items || []).filter((i) => !oldNames.has(normTxt(i.productName)));
+      if (check.length === 0) return null;
+      const list = Array.isArray(sr.assignedCompanies) ? sr.assignedCompanies : [];
+      if (list.length === 0) {
+        return `${sr.name} এর কোনো company assign করা নেই! আগে Users > Assign Company করুন।`;
+      }
+      for (const it of check) {
+        let company = it.company;
+        let phone = '';
+        if (it.productId && ObjectId.isValid(String(it.productId))) {
+          const p = await productCollection.findOne({ _id: new ObjectId(String(it.productId)) }, { projection: { company: 1, companyContact: 1 } });
+          if (p) { company = p.company; phone = p.companyContact || ''; }
+        }
+        const ok = list.some(
+          (c) => normTxt(c.businessName) === normTxt(company) && (!phone || !c.contactNumber || String(c.contactNumber).trim() === String(phone).trim())
+        );
+        if (!ok) return `${sr.name} এর জন্য "${company}" company assign করা নেই! (${it.productName})`;
+      }
+      return null;
+    };
+
     app.get('/sales', async (req, res) => {
       const result = await salesCollection.find().toArray();
       res.send(result);
@@ -5009,6 +6092,28 @@ async function run() {
         res.on('finish', () => { if (res.statusCode >= 400) recentKeys.delete(key); });
       }
       item.createdAt = new Date().toISOString();
+      {
+        const cu = req.staff || req.client;
+        if (cu) {
+          item.createdBy = cu.name || '';
+          item.createdByRole = req.staff ? (req.staff.role || 'Staff') : 'Super Admin';
+          item.createdById = String(cu._id);
+        }
+      }
+      if (!item.directSales) {
+        const srErr = await checkSrCompanies(item.srId, item.items || [], []);
+        if (srErr) return res.status(400).send({ message: srErr });
+      }
+      if (req.staff && String(req.staff.role || '').trim().toLowerCase() === 'sr') {
+        item.srId = String(req.staff._id);
+        item.sr = req.staff.name;
+        const srErr2 = await checkSrCompanies(
+          item.srId,
+          [...(item.items || []), ...(item.freeItems || []), ...(item.damageItems || []), ...(item.returnItems || [])],
+          []
+        );
+        if (srErr2) return res.status(400).send({ message: srErr2 });
+      }
       if (item.status === 'Delivered') item.deliveredAt = item.createdAt;
       if ((item.damageItems || []).length > 0) item.damageAt = item.createdAt;
       let allocations = [];
@@ -5049,7 +6154,7 @@ async function run() {
     app.put('/sales/:id', async (req, res) => {
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
-      const { unsetFields: unsetFieldsRaw, stockBorrowConfirmed, stockAllocations: _ignoreAlloc, _id: _ignoreId, createdAt: _ignoreCreated, ...updatedData } = req.body;
+      const { unsetFields: unsetFieldsRaw, stockBorrowConfirmed, stockAllocations: _ignoreAlloc, _id: _ignoreId, createdAt: _ignoreCreated, createdBy: _cb1, createdByRole: _cb2, createdById: _cb3, ...updatedData } = req.body;
       const unsetFields = cleanUnset(unsetFieldsRaw);
       const allowBorrow = stockBorrowConfirmed === true;
 
@@ -5066,6 +6171,11 @@ async function run() {
 
       const existingSale = await salesCollection.findOne(query);
       let allocationsToApply = null;
+
+      if (existingSale && !existingSale.directSales && Array.isArray(updatedData.items)) {
+        const srErr = await checkSrCompanies(updatedData.srId || existingSale.srId, updatedData.items, existingSale.items || []);
+        if (srErr) return res.status(400).send({ message: srErr });
+      }
 
       // damageItems notun add/change hole time track kora (Sales Return Report er jonno)
       if (existingSale && Array.isArray(updatedData.damageItems) && updatedData.damageItems.length > 0) {
