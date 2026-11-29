@@ -1597,6 +1597,9 @@ async function run() {
       orderDirectSales: ['create_order', 'wholesale'],
       orderPaymentMethod: ['create_order', 'wholesale', 'sales_delivery'],
       purchasePaymentMethod: ['purchase_add', 'purchase_all', 'purchase_receive'],
+      bulkReturnSaveCollectedBy: ['sales_bulk_return'],
+      damageSaveCollectedBy: ['damage_stock_invoice'],
+      salesReturnSaveCollectedBy: ['sales_return'],
     };
     const LOOKUP_READ = ['/product', '/category', '/unit', '/company', '/customer', '/route', '/user', '/userRole'];
     const FIN_READ = [
@@ -4198,12 +4201,10 @@ async function run() {
     const damageReturnShort = async (items = [], excludeId = null) => {
       const num = (v) => Number(v) || 0;
       const key = (n, c, p) => `${String(n || '').trim().toLowerCase()}|${String(c || '').trim().toLowerCase()}|${String(p || '').trim().toLowerCase()}`;
-      const [sales, dmg, purchases, rets] = await Promise.all([
-        salesCollection.find({ status: 'Delivered', 'damageItems.0': { $exists: true } }).toArray(),
-        salesDamageCollection.find().toArray(),
-        purchaseCollection.find({ 'damageItems.0': { $exists: true } }).toArray(),
-        damageReturnCollection.find().toArray(),
-      ]);
+      const sales = await salesCollection.find({ status: 'Delivered', 'damageItems.0': { $exists: true } }).toArray();
+      const dmg = await salesDamageCollection.find().toArray();
+      const purchases = await purchaseCollection.find({ 'damageItems.0': { $exists: true } }).toArray();
+      const rets = await damageReturnCollection.find().toArray();
       const invs = [];
       sales.forEach((s) => invs.push({ ts: Date.parse(s.damageAt || s.createdAt) || 0, items: s.damageItems || [] }));
       dmg.forEach((d) => invs.push({ ts: Date.parse(d.createdAt) || 0, items: d.items || [] }));
