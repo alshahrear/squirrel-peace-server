@@ -159,7 +159,8 @@ const parseDevice = (ua = '') => {
   return `${br} · ${os}`;
 };
 // ===== একসাথে সর্বোচ্চ কয়টা device (ডিভাইস) চলবে =====
-const MAX_DEVICES = 2;
+const MAX_DEVICES = 2; // admin ও client (dealer) — ২টা device
+const MAX_STAFF_DEVICES = 1; // client এর staff — ১টা device
 const getSess = (d) => {
   if (!d || !d.sessionId) return [];
   const a = Array.isArray(d.sessions) ? d.sessions.filter((x) => x && x.sid) : [];
@@ -168,11 +169,11 @@ const getSess = (d) => {
 };
 const sidOk = (d, sid) => !!sid && getSess(d).some((x) => x.sid === sid);
 // একই ধরনের device (যেমন Chrome · Windows) আবার login করলে আগেরটা বদলায়, তাই refresh এ অন্য device কাটা পড়ে না
-const addSess = (d, sid, req) => {
+const addSess = (d, sid, req, max = MAX_DEVICES) => {
   const dev = parseDevice(req.headers['user-agent']);
   const a = getSess(d).filter((x) => x.dev !== dev);
   a.push({ sid, dev });
-  while (a.length > MAX_DEVICES) a.shift();
+  while (a.length > max) a.shift();
   return a;
 };
 const removeSess = (d, sid) => getSess(d).filter((x) => x.sid !== sid);
@@ -1210,6 +1211,59 @@ async function run() {
       });
     });
 
+    // dealer nijer sob device theke logout
+    app.post('/client/logout-all', verifyClientToken, async (req, res) => {
+      try {
+        if (req.staff || req.imp) return res.status(403).send({ message: 'forbidden access' });
+        logLogin(req.client.dbName, req, { userType: 'dealer', userKey: 'dealer', userId: String(req.client._id), name: req.client.name, email: req.client.email, event: 'logout', reason: 'self_all' });
+        await clientCollection.updateOne(
+          { _id: req.client._id },
+          { $set: { login: 'no', lastLogoutAt: new Date(), lastLogoutReason: 'self_all' }, $unset: { sessions: '', sessionId: '' } }
+        );
+        res.send({ success: true });
+      } catch (error) {
+        res.status(500).send({ message: 'Failed to logout' });
+      }
+    });
+
+    // dealer er login activity: dealer + staff (admin impersonation ekhane dekhay na)
+    app.get('/client/login-activity', verifyClientToken, async (req, res) => {
+      try {
+        if (req.staff) return res.status(403).send({ message: 'forbidden access' });
+        const c = req.client;
+        if (!c || !c.dbName) return res.send([]);
+        const db = client.db(c.dbName);
+        const staff = await db.collection('user')
+          .find({}, { projection: { name: 1, email: 1, phone: 1, role: 1, sessionId: 1, sessions: 1 } })
+          .toArray();
+        const lastLogins = await db.collection('loginHistory').aggregate([
+          { $match: { event: 'login' } },
+          { $sort: { at: -1 } },
+          { $group: { _id: '$userKey', ip: { $first: '$ip' } } },
+        ]).toArray();
+        const ipMap = new Map(lastLogins.map((x) => [x._id, x.ip]));
+        const mk = (u, isDealer) => {
+          const key = isDealer ? 'dealer' : String(u._id);
+          const sess = getSess(u);
+          return {
+            _id: String(u._id),
+            name: u.name || '',
+            email: u.email || '',
+            phone: u.phone || '',
+            role: isDealer ? 'Super Admin' : (u.role || ''),
+            ip: ipMap.get(key) || '',
+            devices: sess.map((x) => x.dev || 'Unknown'),
+            deviceCount: sess.length,
+            active: sess.length > 0,
+            isDealer,
+          };
+        };
+        res.send([mk(c, true), ...staff.map((s) => mk(s, false))]);
+      } catch (error) {
+        res.status(500).send({ message: 'Failed to load login activity' });
+      }
+    });
+
     // admin ek client er details (password/hash/session kokhono jabe na)
     app.get('/client/:id', verifyToken, verifyAdmin, async (req, res) => {
       try {
@@ -1355,13 +1409,13 @@ async function run() {
 
       if (tenant.isActive !== true) return res.status(403).json({ message: 'Your company account is inactive!' });
       if (staff.isActive !== true) return res.status(403).json({ message: 'Your account is inactive! Contact your dealer.' });
-      if (getSess(staff).length >= MAX_DEVICES) logLogin(tenant.dbName, req, { userType: 'staff', userKey: String(staff._id), userId: String(staff._id), name: staff.name, email: staff.email, event: 'logout', reason: 'new_login' });
+      if (getSess(staff).length >= MAX_STAFF_DEVICES) logLogin(tenant.dbName, req, { userType: 'staff', userKey: String(staff._id), userId: String(staff._id), name: staff.name, email: staff.email, event: 'logout', reason: 'new_login' });
       logLogin(tenant.dbName, req, { userType: 'staff', userKey: String(staff._id), userId: String(staff._id), name: staff.name, email: staff.email, event: 'login' });
 
       const sid = crypto.randomUUID();
       await client.db(tenant.dbName).collection('user').updateOne(
         { _id: staff._id },
-        { $set: { sessionId: sid, sessions: addSess(staff, sid, req), lastLoginAt: new Date(), lastActiveAt: new Date(), sessionStartedAt: new Date() }, $inc: { loginCount: 1 } }
+        { $set: { sessionId: sid, sessions: addSess(staff, sid, req, MAX_STAFF_DEVICES), lastLoginAt: new Date(), lastActiveAt: new Date(), sessionStartedAt: new Date() }, $inc: { loginCount: 1 } }
       );
       const token = jwt.sign(
         { clientId: String(tenant._id), staffId: String(staff._id), email: staff.email, sid, kind: 'staff' },
@@ -1673,6 +1727,8 @@ async function run() {
       profit_income: { reads: FIN_READ },
       profit_expense: { reads: FIN_READ },
       profit_route_expense: { reads: FIN_READ },
+      profit_bulk_return: { reads: FIN_READ },
+      profit_damage_return: { reads: FIN_READ },
       profit_others: { reads: FIN_READ },
       ...Object.fromEntries(
         [
@@ -3556,7 +3612,8 @@ async function run() {
 
     // Get all sales due payments (newest first)
     app.get('/sales-due-payment', async (req, res) => {
-      const list = await SalesDuePaymentCollection.find().sort({ _id: -1 }).toArray();
+      const sid = srOnlyId(req);
+      const list = await SalesDuePaymentCollection.find(sid ? { $or: [{ createdById: sid }, { srId: sid }] } : {}).sort({ _id: -1 }).toArray();
       const result = list.map((p) => {
         if (p.invoiceNo) return p;
         const parts = new Intl.DateTimeFormat('en-GB', {
@@ -3605,6 +3662,7 @@ async function run() {
         invoiceNo: item.invoiceNo || generateInvoiceNo(),
       };
 
+      if (req.staff) doc.createdById = String(req.staff._id);
       const result = await SalesDuePaymentCollection.insertOne(doc);
       res.send(result);
     });
@@ -3625,7 +3683,8 @@ async function run() {
     // Get all SR targets (newest first)
     app.get('/sales-sr-target', async (req, res) => {
       try {
-        const result = await SalesSrTargetCollection.find().sort({ _id: -1 }).toArray();
+        const sid = srOnlyId(req);
+        const result = await SalesSrTargetCollection.find(sid ? { srId: sid } : {}).sort({ _id: -1 }).toArray();
         res.send(result);
       } catch (error) {
         res.status(500).send({ message: 'Failed to fetch SR targets' });
@@ -4488,7 +4547,8 @@ async function run() {
     // sales damage (standalone damage form) related api
 
     app.get('/sales-damage', async (req, res) => {
-      const result = await salesDamageCollection.find().toArray();
+      const sid = srOnlyId(req);
+      const result = await salesDamageCollection.find(sid ? { createdById: sid } : {}).toArray();
       res.send(result);
     });
 
@@ -4506,6 +4566,7 @@ async function run() {
         if (!plan.ok) return res.status(400).send({ message: 'স্টকে পণ্য নেই!', shortages: plan.shortages });
         item.stockAllocations = plan.allocations;
       }
+      if (req.staff) item.createdById = String(req.staff._id);
       const result = await salesDamageCollection.insertOne(item);
       res.send(result);
     });
@@ -4533,7 +4594,13 @@ async function run() {
     // sales bulk related api
 
     app.get('/sales-bulk-return', async (req, res) => {
-      const result = await salesBulkReturnCollection.find().toArray();
+      const sid = srOnlyId(req);
+      let bq = {};
+      if (sid) {
+        const ids = (await salesCollection.find({ createdById: sid }, { projection: { _id: 1 } }).toArray()).map((s) => String(s._id));
+        bq = { $or: [{ createdById: sid }, { saleId: { $in: ids } }] };
+      }
+      const result = await salesBulkReturnCollection.find(bq).toArray();
       res.send(result);
     });
 
@@ -4549,6 +4616,7 @@ async function run() {
       item.createdAt = new Date().toISOString();
       const plan = await buildSalesBulkReturnPlan(item.items || []);
       item.stockAllocations = plan.allocations;
+      if (req.staff) item.createdById = String(req.staff._id);
       const result = await salesBulkReturnCollection.insertOne(item);
       res.send(result);
     });
@@ -6013,6 +6081,8 @@ async function run() {
         return;
       }
       const total = Math.round(retItems.reduce((a, i) => a + toNum(i.itemTotal ?? i.subtotal), 0) * 100) / 100;
+      const hasCost = retItems.some((i) => i.itemCostTotal !== undefined && i.itemCostTotal !== null);
+      const costTotal = Math.round(retItems.reduce((a, i) => a + toNum(i.itemCostTotal), 0) * 100) / 100;
       const existingBulk = await salesBulkReturnCollection.findOne({ saleId: id });
       const bulkPlan = await buildSalesBulkReturnPlan(retItems, existingBulk?._id || null);
       await salesBulkReturnCollection.updateOne(
@@ -6030,6 +6100,7 @@ async function run() {
             items: retItems,
             returnAmount: total,
             note: s.orderNote || '',
+            returnCostAmount: hasCost ? costTotal : null,
             ...(existingBulk && JSON.stringify(existingBulk.items || []) !== JSON.stringify(retItems)
               ? { editedAt: new Date().toISOString() }
               : {}),
@@ -6071,15 +6142,21 @@ async function run() {
       return null;
     };
 
+    // SR role এর staff হলে তার id (নাহলে null = সব দেখবে)
+    const srOnlyId = (req) =>
+      req.staff && String(req.staff.role || '').trim().toLowerCase() === 'sr' ? String(req.staff._id) : null;
+
     app.get('/sales', async (req, res) => {
-      const result = await salesCollection.find().toArray();
+      const sid = srOnlyId(req);
+      const result = await salesCollection.find(sid ? { createdById: sid } : {}).toArray();
       res.send(result);
     });
 
     app.get('/sales/:id', async (req, res) => {
       const id = req.params.id;
       const query = { _id: new ObjectId(id) };
-      const result = await salesCollection.findOne(query);
+      const sid = srOnlyId(req);
+      const result = await salesCollection.findOne(sid ? { ...query, createdById: sid } : query);
       res.send(result);
     });
 
