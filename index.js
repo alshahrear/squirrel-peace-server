@@ -1,5 +1,6 @@
 const dns = require('dns');
-dns.setServers(['8.8.8.8', '8.8.4.4']);
+dns.setServers(['1.1.1.1', '1.0.0.1', '8.8.8.8', '8.8.4.4']);
+dns.setDefaultResultOrder('ipv4first');
 const express = require('express');
 const app = express();
 const cors = require('cors');
@@ -103,6 +104,7 @@ app.use(
     },
   })
 );
+app.use('/support', express.json({ limit: '6mb' }));
 app.use(express.json({ limit: '1mb' }));
 
 // body তে '$' দিয়ে শুরু বা '.' যুক্ত key থাকলে বাতিল (NoSQL injection / অন্য field overwrite ঠেকাতে)
@@ -278,7 +280,7 @@ app.get('/data-version', async (req, res) => {
 });
 
 
-const uri = `mongodb+srv://${encodeURIComponent(process.env.DB_USER)}:${encodeURIComponent(process.env.DB_PASS)}@cluster0.3wtib.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0`;
+const uri = process.env.MONGO_URI || `mongodb+srv://${encodeURIComponent(process.env.DB_USER)}:${encodeURIComponent(process.env.DB_PASS)}@cluster0.3wtib.mongodb.net/?retryWrites=true&w=majority&appName=Cluster0`;
 
 // Create a MongoClient with a MongoClientOptions object to set the Stable API version
 const client = new MongoClient(uri, {
@@ -1546,6 +1548,209 @@ async function run() {
 
 
 
+    // ===== Support messages (control database এ save হয়) =====
+    const supportCollection = controlDb.collection('support');
+    // ৩০ দিনের পুরোনো support message database থেকে নিজে নিজে delete হবে
+    supportCollection.createIndex({ createdAt: 1 }, { expireAfterSeconds: 30 * 24 * 3600 }).catch(() => { });
+
+    // client / staff: support message পাঠানো
+    app.post('/support', mkLimiter(15 * 60 * 1000, 10, 'Too many messages. Try again later.'), verifyClientToken, async (req, res) => {
+      if (req.staff && !((req.staff.permissions || {}).support || []).includes('post')) {
+        return res.status(403).send({ message: 'You do not have permission for this action' });
+      }
+      if (req.imp) return res.status(403).send({ message: 'forbidden access' });
+      const b = req.body || {};
+      const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+      const message = str(b.message, 1000);
+      if (!message) return res.status(400).send({ message: 'Please write your message!' });
+      const attachments = [];
+      if (Array.isArray(b.attachments)) {
+        for (const a of b.attachments.slice(0, 3)) {
+          const data = typeof a?.data === 'string' ? a.data : '';
+          if (!/^data:[\w.+\-\/]+;base64,/.test(data) || data.length > 1500000) {
+            return res.status(400).send({ message: 'Invalid attachment!' });
+          }
+          attachments.push({
+            name: str(a.name, 120) || 'file',
+            type: str(a.type, 100) || 'application/octet-stream',
+            size: Math.round(data.length * 0.75),
+            data,
+          });
+        }
+      }
+      const who = req.staff || req.client;
+      const result = await supportCollection.insertOne({
+        clientId: String(req.client._id),
+        dealerName: req.client.name || '',
+        status: 'Request',
+        name: str(b.name, 100) || who.name || '',
+        role: req.staff ? req.staff.role || 'Staff' : 'Super Admin',
+        phone: str(b.phone, 20) || who.phone || '',
+        email: str(b.email, 150) || who.email || '',
+        message,
+        attachments,
+        createdAt: new Date(),
+      });
+      res.send({ success: true, insertedId: result.insertedId });
+    });
+
+    // client / staff: নিজের last 30 দিনের support history
+    app.get('/support/my', verifyClientToken, async (req, res) => {
+      if (req.staff && !((req.staff.permissions || {}).support || []).includes('get')) {
+        return res.status(403).send({ message: 'You do not have permission for this action' });
+      }
+      const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      const q = { clientId: String(req.client._id), createdAt: { $gte: since } };
+      if (req.staff) q.email = req.staff.email;
+      const result = await supportCollection
+        .find(q, { projection: { name: 1, role: 1, phone: 1, email: 1, message: 1, status: 1, createdAt: 1, 'attachments.name': 1, 'attachments.type': 1, 'attachments.size': 1, 'reply.message': 1, 'reply.repliedAt': 1, 'reply.editedAt': 1, 'reply.attachments.name': 1, 'reply.attachments.type': 1, 'reply.attachments.size': 1 } })
+        .sort({ createdAt: -1 })
+        .toArray();
+      res.send(result);
+    });
+
+    // admin: সব support message
+    app.get('/support', verifyToken, verifyAdmin, async (req, res) => {
+      const result = await supportCollection.find({}, { projection: { 'attachments.data': 0, 'reply.attachments.data': 0 } }).sort({ createdAt: -1 }).toArray();
+      res.send(result);
+    });
+
+    // client / staff: নিজের message এর একটা attachment (data সহ)
+    app.get('/support/my/:id/attachment/:idx', verifyClientToken, async (req, res) => {
+      if (req.staff && !((req.staff.permissions || {}).support || []).includes('get')) {
+        return res.status(403).send({ message: 'You do not have permission for this action' });
+      }
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Message not found' });
+      const q = { _id: new ObjectId(req.params.id), clientId: String(req.client._id) };
+      if (req.staff) q.email = req.staff.email;
+      const doc = await supportCollection.findOne(q, { projection: { attachments: 1 } });
+      const a = doc?.attachments?.[Number(req.params.idx)];
+      if (!a) return res.status(404).send({ message: 'File not found' });
+      res.send(a);
+    });
+
+    // client / staff: নিজের message এর reply এর একটা attachment (data সহ)
+    app.get('/support/my/:id/reply-attachment/:idx', verifyClientToken, async (req, res) => {
+      if (req.staff && !((req.staff.permissions || {}).support || []).includes('get')) {
+        return res.status(403).send({ message: 'You do not have permission for this action' });
+      }
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Message not found' });
+      const q = { _id: new ObjectId(req.params.id), clientId: String(req.client._id) };
+      if (req.staff) q.email = req.staff.email;
+      const doc = await supportCollection.findOne(q, { projection: { 'reply.attachments': 1 } });
+      const a = doc?.reply?.attachments?.[Number(req.params.idx)];
+      if (!a) return res.status(404).send({ message: 'File not found' });
+      res.send(a);
+    });
+
+    // admin: একটা support message এর একটা attachment (data সহ)
+    app.get('/support/:id/attachment/:idx', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Message not found' });
+      const doc = await supportCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { attachments: 1 } });
+      const a = doc?.attachments?.[Number(req.params.idx)];
+      if (!a) return res.status(404).send({ message: 'File not found' });
+      res.send(a);
+    });
+
+    // admin: support request solved করা
+    app.patch('/support/:id/solve', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Message not found' });
+      const admin = await usersCollection.findOne({ email: req.decoded.email }, CI_OPT);
+      const item = {
+        status: 'Solved',
+        solvedAt: new Date(),
+        solvedBy: { name: admin?.name || '', email: req.decoded.email },
+      };
+      const result = await supportCollection.updateOne({ _id: new ObjectId(req.params.id) }, { $set: item });
+      if (!result.matchedCount) return res.status(404).send({ message: 'Message not found' });
+      res.send({ success: true, item });
+    });
+
+    // ===== admin: support reply (একবার reply, তারপর যতবার খুশি edit) =====
+    const cleanReplyFiles = (arr) => {
+      const out = [];
+      if (!Array.isArray(arr)) return out;
+      for (const a of arr.slice(0, 3)) {
+        const data = typeof a?.data === 'string' ? a.data : '';
+        if (!/^data:[\w.+\-\/]+;base64,/.test(data) || data.length > 1500000) return null;
+        out.push({
+          name: (typeof a.name === 'string' ? a.name.trim().slice(0, 120) : '') || 'file',
+          type: (typeof a.type === 'string' ? a.type.trim().slice(0, 100) : '') || 'application/octet-stream',
+          size: Math.round(data.length * 0.75),
+          data,
+        });
+      }
+      return out;
+    };
+    const publicReply = (r) => (r ? { ...r, attachments: (r.attachments || []).map(({ data, ...x }) => x) } : null);
+
+    // admin: reply এর একটা attachment (data সহ)
+    app.get('/support/:id/reply-attachment/:idx', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Message not found' });
+      const doc = await supportCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { reply: 1 } });
+      const a = doc?.reply?.attachments?.[Number(req.params.idx)];
+      if (!a) return res.status(404).send({ message: 'File not found' });
+      res.send(a);
+    });
+
+    // admin: প্রথমবার reply
+    app.post('/support/:id/reply', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Message not found' });
+      const b = req.body || {};
+      const message = typeof b.message === 'string' ? b.message.trim().slice(0, 1000) : '';
+      if (!message) return res.status(400).send({ message: 'Please write your reply!' });
+      const attachments = cleanReplyFiles(b.attachments);
+      if (!attachments) return res.status(400).send({ message: 'Invalid attachment!' });
+      const admin = await usersCollection.findOne({ email: req.decoded.email }, CI_OPT);
+      const reply = {
+        message,
+        attachments,
+        repliedAt: new Date(),
+        repliedBy: { name: admin?.name || '', email: req.decoded.email },
+      };
+      const result = await supportCollection.updateOne(
+        { _id: new ObjectId(req.params.id), reply: { $exists: false } },
+        { $set: { reply } }
+      );
+      if (!result.matchedCount) {
+        const ex = await supportCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { _id: 1 } });
+        return res.status(ex ? 409 : 404).send({ message: ex ? 'Already replied!' : 'Message not found' });
+      }
+      res.send({ success: true, reply: publicReply(reply) });
+    });
+
+    // admin: reply edit
+    app.put('/support/:id/reply', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Message not found' });
+      const b = req.body || {};
+      const message = typeof b.message === 'string' ? b.message.trim().slice(0, 1000) : '';
+      if (!message) return res.status(400).send({ message: 'Please write your reply!' });
+      const attachments = cleanReplyFiles(b.attachments);
+      if (!attachments) return res.status(400).send({ message: 'Invalid attachment!' });
+      const admin = await usersCollection.findOne({ email: req.decoded.email }, CI_OPT);
+      const result = await supportCollection.updateOne(
+        { _id: new ObjectId(req.params.id), reply: { $exists: true } },
+        {
+          $set: {
+            'reply.message': message,
+            'reply.attachments': attachments,
+            'reply.editedAt': new Date(),
+            'reply.editedBy': { name: admin?.name || '', email: req.decoded.email },
+          },
+        }
+      );
+      if (!result.matchedCount) return res.status(404).send({ message: 'Reply not found' });
+      const doc = await supportCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { reply: 1 } });
+      res.send({ success: true, reply: publicReply(doc.reply) });
+    });
+
+    // admin: support message delete
+    app.delete('/support/:id', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Message not found' });
+      const result = await supportCollection.deleteOne({ _id: new ObjectId(req.params.id) });
+      res.send(result);
+    });
+
     // ===== বাকি সব API সুরক্ষিত (PROTECT_API=true হলে চালু হবে) =====
     const requireApiAuth = async (req, res, next) => {
       if (req.method === 'OPTIONS') return next();
@@ -1763,6 +1968,7 @@ async function run() {
       user_assign: { apis: ['/user-permission'], reads: ['/user'] },
       user_role: { apis: ['/userRole'] },
       features: { apis: ['/feature'] },
+      support: { apis: ['/support'] },
     };
 
     // শুধু জানা module key ও জানা action গ্রহণ করে; Add/Edit/Delete থাকলে View নিজে থেকে যোগ হয়
