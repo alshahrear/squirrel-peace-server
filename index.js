@@ -1751,6 +1751,192 @@ async function run() {
       res.send(result);
     });
 
+    // ===== Client Meet (control database এ save হয়) =====
+    const meetCollection = controlDb.collection('clientMeet');
+    const MEET_LINK_RULE = /^https?:\/\/\S+$/i;
+
+    const getMeetAdmin = async (req) => {
+      const a = await usersCollection.findOne({ email: req.decoded.email }, CI_OPT);
+      return { name: a?.name || '', email: req.decoded.email };
+    };
+
+    // client id + staff id থেকে নাম/ফোন/ইমেইল সহ snapshot বানানো
+    const buildMeetClients = async (items) => {
+      if (!Array.isArray(items)) return [];
+      const picked = items.slice(0, 2000).filter((i) => i && ObjectId.isValid(String(i.clientId)));
+      const ids = [...new Set(picked.map((i) => String(i.clientId)))].map((i) => new ObjectId(i));
+      const dbClients = await clientCollection.find({ _id: { $in: ids } }).toArray();
+      const byId = new Map(dbClients.map((c) => [String(c._id), c]));
+      const seen = new Set();
+      const out = [];
+      for (const it of picked) {
+        const cid = String(it.clientId);
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+        const c = byId.get(cid);
+        if (!c) continue;
+        const want = (Array.isArray(it.staffIds) ? it.staffIds : [])
+          .map(String)
+          .filter((x) => ObjectId.isValid(x))
+          .map((x) => new ObjectId(x));
+        let staffs = [];
+        if (c.dbName && want.length) {
+          staffs = await client.db(c.dbName).collection('user')
+            .find({ _id: { $in: want } }, { projection: { name: 1, email: 1, phone: 1, role: 1 } })
+            .toArray();
+        }
+        out.push({
+          clientId: cid,
+          name: c.name || '',
+          email: c.email || '',
+          phone: c.phone || '',
+          staffs: staffs.map((s) => ({
+            staffId: String(s._id),
+            name: s.name || '',
+            email: s.email || '',
+            phone: s.phone || '',
+            role: s.role || '',
+          })),
+        });
+      }
+      return out;
+    };
+
+    // যারা এখন Continue meet এ আছে, তাদের আবার meet দেওয়া যাবে না
+    const meetConflict = async (clients, exceptId) => {
+      const q = { status: 'Continue' };
+      if (exceptId) q._id = { $ne: new ObjectId(exceptId) };
+      const active = await meetCollection.find(q, { projection: { clients: 1 } }).toArray();
+      const bc = new Set();
+      const bs = new Set();
+      active.forEach((m) =>
+        (m.clients || []).forEach((c) => {
+          bc.add(String(c.clientId));
+          (c.staffs || []).forEach((s) => bs.add(String(s.staffId)));
+        })
+      );
+      for (const c of clients) {
+        if (bc.has(String(c.clientId))) return `${c.name} এখন আরেকটা meet এ আছে!`;
+        for (const s of c.staffs || []) {
+          if (bs.has(String(s.staffId))) return `${s.name} এখন আরেকটা meet এ আছে!`;
+        }
+      }
+      return '';
+    };
+
+    // client / staff: নিজের জন্য চালু (Continue) meet আছে কিনা
+    app.get('/meet/my', verifyClientToken, async (req, res) => {
+      if (req.staff && !((req.staff.permissions || {}).support || []).includes('get')) {
+        return res.send({ active: false });
+      }
+      const clientId = String(req.client._id);
+      const q = { status: 'Continue' };
+      if (req.staff) q.clients = { $elemMatch: { clientId, 'staffs.staffId': String(req.staff._id) } };
+      else q['clients.clientId'] = clientId;
+      const m = await meetCollection.findOne(q, { sort: { createdAt: -1 }, projection: { link: 1, createdAt: 1 } });
+      if (!m) return res.send({ active: false });
+      res.send({ active: true, link: m.link, createdAt: m.createdAt });
+    });
+
+    // admin: সব client + তাদের staff
+    app.get('/meet/clients', verifyToken, verifyAdmin, async (req, res) => {
+      const list = await clientCollection
+        .find({}, { projection: { name: 1, email: 1, phone: 1, dbName: 1 } })
+        .sort({ name: 1 })
+        .toArray();
+      const out = await Promise.all(
+        list.map(async (c) => {
+          let staffs = [];
+          if (c.dbName) {
+            staffs = await client.db(c.dbName).collection('user')
+              .find({}, { projection: { name: 1, email: 1, phone: 1, role: 1 } })
+              .sort({ name: 1 })
+              .toArray();
+          }
+          return {
+            _id: String(c._id),
+            name: c.name || '',
+            email: c.email || '',
+            phone: c.phone || '',
+            staffs: staffs.map((s) => ({
+              _id: String(s._id),
+              name: s.name || '',
+              email: s.email || '',
+              phone: s.phone || '',
+              role: s.role || '',
+            })),
+          };
+        })
+      );
+      res.send(out);
+    });
+
+    // admin: meet list
+    app.get('/meet', verifyToken, verifyAdmin, async (req, res) => {
+      const result = await meetCollection.find({}).sort({ createdAt: -1 }).toArray();
+      res.send(result);
+    });
+
+    // admin: নতুন meet set করা
+    app.post('/meet', verifyToken, verifyAdmin, async (req, res) => {
+      const link = typeof req.body?.link === 'string' ? req.body.link.trim().slice(0, 500) : '';
+      if (!MEET_LINK_RULE.test(link)) return res.status(400).send({ message: 'Invalid meet link!' });
+      const clients = await buildMeetClients(req.body?.clients);
+      if (!clients.length) return res.status(400).send({ message: 'Select at least one client!' });
+      const conflictMsg = await meetConflict(clients, null);
+      if (conflictMsg) return res.status(400).send({ message: conflictMsg });
+      const doc = { link, clients, status: 'Continue', setBy: await getMeetAdmin(req), createdAt: new Date() };
+      const r = await meetCollection.insertOne(doc);
+      res.send({ success: true, item: { ...doc, _id: r.insertedId } });
+    });
+
+    // admin: meet edit (link + client/staff)
+    app.put('/meet/:id', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Meet not found' });
+      const link = typeof req.body?.link === 'string' ? req.body.link.trim().slice(0, 500) : '';
+      if (!MEET_LINK_RULE.test(link)) return res.status(400).send({ message: 'Invalid meet link!' });
+      const clients = await buildMeetClients(req.body?.clients);
+      if (!clients.length) return res.status(400).send({ message: 'Select at least one client!' });
+      const curMeet = await meetCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { status: 1 } });
+      if (!curMeet) return res.status(404).send({ message: 'Meet not found' });
+      if (curMeet.status === 'Close') return res.status(400).send({ message: 'Close করা meet edit করা যাবে না!' });
+      if (curMeet && curMeet.status !== 'Close') {
+        const conflictMsg = await meetConflict(clients, req.params.id);
+        if (conflictMsg) return res.status(400).send({ message: conflictMsg });
+      }
+      const r = await meetCollection.updateOne(
+        { _id: new ObjectId(req.params.id) },
+        { $set: { link, clients, editedBy: await getMeetAdmin(req), editedAt: new Date() } }
+      );
+      if (!r.matchedCount) return res.status(404).send({ message: 'Meet not found' });
+      const item = await meetCollection.findOne({ _id: new ObjectId(req.params.id) });
+      res.send({ success: true, item });
+    });
+
+    // admin: meet close
+    app.patch('/meet/:id/close', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Meet not found' });
+      const cur = await meetCollection.findOne({ _id: new ObjectId(req.params.id) });
+      if (!cur) return res.status(404).send({ message: 'Meet not found' });
+      if (cur.status === 'Close') return res.send({ success: true, item: cur });
+      const closedAt = new Date();
+      const durationMs = Math.max(closedAt.getTime() - new Date(cur.createdAt).getTime(), 0);
+      const r = await meetCollection.updateOne(
+        { _id: new ObjectId(req.params.id) },
+        { $set: { status: 'Close', closedBy: await getMeetAdmin(req), closedAt, durationMs } }
+      );
+      if (!r.matchedCount) return res.status(404).send({ message: 'Meet not found' });
+      const item = await meetCollection.findOne({ _id: new ObjectId(req.params.id) });
+      res.send({ success: true, item });
+    });
+
+    // admin: meet delete
+    app.delete('/meet/:id', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Meet not found' });
+      const r = await meetCollection.deleteOne({ _id: new ObjectId(req.params.id) });
+      res.send(r);
+    });
+
     // ===== বাকি সব API সুরক্ষিত (PROTECT_API=true হলে চালু হবে) =====
     const requireApiAuth = async (req, res, next) => {
       if (req.method === 'OPTIONS') return next();
@@ -1968,6 +2154,7 @@ async function run() {
       user_assign: { apis: ['/user-permission'], reads: ['/user'] },
       user_role: { apis: ['/userRole'] },
       features: { apis: ['/feature'] },
+      subscription: { apis: ['/subscription'] },
       support: { apis: ['/support'] },
     };
 
