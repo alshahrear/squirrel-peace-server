@@ -973,6 +973,7 @@ async function run() {
         req.client = c;
         next();
       } catch (e) {
+        console.error('verifyClientToken failed:', req.method, req.originalUrl, e.message);
         res.status(401).send({ message: 'unauthorized access' });
       }
     };
@@ -1935,6 +1936,261 @@ async function run() {
       if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Meet not found' });
       const r = await meetCollection.deleteOne({ _id: new ObjectId(req.params.id) });
       res.send(r);
+    });
+
+    // ===== Subscription requests (control database এ save হয়) =====
+    const subCollection = controlDb.collection('subscription');
+    subCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    subCollection.createIndex({ invoiceNo: 1 }, { unique: true, partialFilterExpression: { invoiceNo: { $type: 'string' } } }).catch(() => { });
+    const makeSubInvoiceNo = async () => {
+      for (let i = 0; i < 10; i++) {
+        const no = `SUB-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        if (!(await subCollection.findOne({ invoiceNo: no }, { projection: { _id: 1 } }))) return no;
+      }
+      throw new Error('Invoice generate failed');
+    };
+    const SUB_PLANS = {
+      smart: { name: 'Smart Start', months: 1, price: 1000 },
+      growth: { name: 'Growth Pro', months: 3, price: 2700 },
+      visionary: { name: 'Visionary', months: 6, price: 5000 },
+    };
+    const SUB_METHODS = { bkash: 'bKash', nagad: 'Nagad', rocket: 'Rocket' };
+    const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+
+    // Dhaka time অনুযায়ী চলতি মাস থেকে count টা মাস ("YYYY-MM")
+    const subMonthList = (count) => {
+      const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit' }).formatToParts(new Date());
+      const y = Number(parts.find((p) => p.type === 'year').value);
+      const m = Number(parts.find((p) => p.type === 'month').value);
+      return Array.from({ length: count }, (_, i) => {
+        const d = new Date(Date.UTC(y, m - 1 + i, 1));
+        return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      });
+    };
+
+    // dealer: payment process শেষ হলে request পাঠানো
+    app.post('/subscription', mkLimiter(15 * 60 * 1000, 10, 'Too many requests. Try again later.'), verifyClientToken, async (req, res) => {
+      if (req.staff || req.imp) return res.status(403).send({ message: 'forbidden access' });
+      const b = req.body || {};
+      const planId = String(b.planId || '');
+      const methodId = String(b.method || '');
+      if (!hasOwn(SUB_PLANS, planId)) return res.status(400).send({ message: 'Invalid package!' });
+      if (!hasOwn(SUB_METHODS, methodId)) return res.status(400).send({ message: 'Invalid payment method!' });
+      const senderNumber = String(b.senderNumber || '').replace(/\D/g, '');
+      if (!/^01\d{9,10}$/.test(senderNumber)) return res.status(400).send({ message: 'Invalid sender number!' });
+      const trxId = String(b.trxId || '').trim().toUpperCase();
+      if (!/^[A-Z0-9]{6,20}$/.test(trxId)) return res.status(400).send({ message: 'Invalid transaction ID!' });
+      if (await subCollection.findOne({ trxId }, { projection: { _id: 1 } })) {
+        return res.status(400).send({ message: 'This transaction ID is already used!' });
+      }
+
+      const clientId = String(req.client._id);
+      const dup = await subCollection.findOne({
+        clientId, planId, senderNumber, status: 'Request',
+        createdAt: { $gte: new Date(Date.now() - 10 * 60 * 1000) },
+      }, { projection: { _id: 1 } });
+      if (dup) return res.send({ success: true, duplicate: true });
+
+      const plan = SUB_PLANS[planId];
+      const invoiceNo = await makeSubInvoiceNo();
+      const attemptId = String(b.attemptId || '');
+      if (/^[A-Za-z0-9-]{8,60}$/.test(attemptId)) {
+        await procCollection.updateOne(
+          { clientId, 'attempts.attemptId': attemptId },
+          { $set: { 'attempts.$.done': true, 'attempts.$.doneAt': new Date() } }
+        ).catch(() => { });
+      }
+      const result = await subCollection.insertOne({
+        invoiceNo,
+        clientId,
+        dealerName: req.client.name || '',
+        status: 'Request',
+        name: req.client.name || '',
+        role: 'Super Admin',
+        phone: req.client.phone || '',
+        email: req.client.email || '',
+        planId,
+        planName: plan.name,
+        monthCount: plan.months,
+        monthList: subMonthList(plan.months),
+        amount: plan.price,
+        method: SUB_METHODS[methodId],
+        senderNumber,
+        trxId,
+        note: String(b.note || '').trim().slice(0, 500),
+        createdAt: new Date(),
+      });
+      res.send({ success: true, insertedId: result.insertedId });
+    });
+
+    // dealer: নিজের payment history (শুধু নিজের clientId এর data)
+    app.get('/subscription/my', verifyClientToken, async (req, res) => {
+      if (req.staff || req.imp) return res.status(403).send({ message: 'forbidden access' });
+      const list = await subCollection
+        .find(
+          { clientId: String(req.client._id) },
+          { projection: { invoiceNo: 1, planName: 1, monthCount: 1, amount: 1, method: 1, senderNumber: 1, trxId: 1, status: 1, createdAt: 1, approvedAt: 1 } }
+        )
+        .sort({ createdAt: -1 })
+        .toArray();
+      res.send(list);
+    });
+
+    // ===== Subscription process (অসম্পূর্ণ step track, control database এ save হয়) =====
+    const procCollection = controlDb.collection('subscriptionProcess');
+    procCollection.dropIndex('clientId_1_day_1').catch(() => { }).then(() => procCollection.createIndex({ clientId: 1, day: 1, planId: 1 }, { unique: true })).catch(() => { });
+    procCollection.createIndex({ lastAt: 1 }, { expireAfterSeconds: 60 * 24 * 3600 }).catch(() => { });
+    const dhakaDay = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+
+    // dealer: step 1 / 2 / 3 complete হলে track করা
+    app.post('/subscription/process', mkLimiter(15 * 60 * 1000, 120, 'Too many requests. Try again later.'), verifyClientToken, async (req, res) => {
+      if (req.staff || req.imp) return res.status(403).send({ message: 'forbidden access' });
+      const b = req.body || {};
+      const planId = String(b.planId || '');
+      if (!hasOwn(SUB_PLANS, planId)) return res.status(400).send({ message: 'Invalid package!' });
+      const attemptId = String(b.attemptId || '');
+      if (!/^[A-Za-z0-9-]{8,60}$/.test(attemptId)) return res.status(400).send({ message: 'Invalid attempt!' });
+      const step = Number(b.step);
+      if (![1, 2, 3].includes(step)) return res.status(400).send({ message: 'Invalid step!' });
+      const methodId = String(b.method || '');
+      const method = hasOwn(SUB_METHODS, methodId) ? SUB_METHODS[methodId] : '';
+      const clientId = String(req.client._id);
+      const day = dhakaDay();
+      const now = new Date();
+
+      const r = await procCollection.updateOne(
+        { clientId, day, planId, attempts: { $elemMatch: { attemptId, done: { $ne: true } } } },
+        { $max: { 'attempts.$.step': step }, $set: { 'attempts.$.planId': planId, 'attempts.$.method': method, 'attempts.$.updatedAt': now, lastAt: now } }
+      );
+      if (r.matchedCount) return res.send({ success: true });
+
+      const exists = await procCollection.findOne({ clientId, day, planId, 'attempts.attemptId': attemptId }, { projection: { _id: 1 } });
+      if (exists) return res.send({ success: true });
+
+      await procCollection.updateOne(
+        { clientId, day, planId },
+        {
+          $push: { attempts: { attemptId, step, planId, method, done: false, startedAt: now, updatedAt: now } },
+          $set: {
+            lastAt: now,
+            status: 'New',
+            dealerName: req.client.name || '',
+            name: req.client.name || '',
+            role: 'Super Admin',
+            phone: req.client.phone || '',
+            email: req.client.email || '',
+          },
+          $unset: { checkedAt: '', checkedBy: '' },
+          $setOnInsert: { createdAt: now },
+        },
+        { upsert: true }
+      );
+      res.send({ success: true });
+    });
+
+    // admin: অসম্পূর্ণ process list (প্রতি client + প্রতি দিনে একটা row)
+    app.get('/subscription/process', verifyToken, verifyAdmin, async (req, res) => {
+      const docs = await procCollection.find({}).sort({ lastAt: -1 }).limit(1000).toArray();
+      const out = [];
+      docs.forEach((d) => {
+        const open = (d.attempts || []).filter((a) => !a.done);
+        if (!open.length) return;
+        const counts = { 1: 0, 2: 0, 3: 0 };
+        open.forEach((a) => { counts[a.step] = (counts[a.step] || 0) + 1; });
+        const maxStep = Math.max(...open.map((a) => a.step));
+        const last = open.reduce((x, y) => (new Date(y.updatedAt) > new Date(x.updatedAt) ? y : x));
+        const plan = SUB_PLANS[d.planId || last.planId] || {};
+        out.push({
+          _id: String(d._id),
+          day: d.day,
+          clientId: d.clientId,
+          name: d.name || '',
+          role: d.role || '',
+          phone: d.phone || '',
+          email: d.email || '',
+          status: d.status || 'New',
+          lastAt: d.lastAt,
+          counts,
+          maxStep,
+          planName: plan.name || '',
+          amount: plan.price || 0,
+          monthCount: plan.months || 0,
+          method: last.method || '',
+          checkedAt: d.checkedAt || null,
+          checkedBy: d.checkedBy || null,
+        });
+      });
+      res.send(out);
+    });
+
+    // admin: checked করা
+    app.patch('/subscription/process/:id/check', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Record not found' });
+      const admin = await usersCollection.findOne({ email: req.decoded.email }, CI_OPT);
+      const item = {
+        status: 'Checked',
+        checkedAt: new Date(),
+        checkedBy: { name: admin?.name || '', email: req.decoded.email },
+      };
+      const r = await procCollection.updateOne({ _id: new ObjectId(req.params.id), status: { $ne: 'Checked' } }, { $set: item });
+      if (!r.matchedCount) {
+        const ex = await procCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { _id: 1 } });
+        return res.status(ex ? 409 : 404).send({ message: ex ? 'Already checked!' : 'Record not found' });
+      }
+      res.send({ success: true, item });
+    });
+
+    // admin: delete
+    app.delete('/subscription/process/:id', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Record not found' });
+      const result = await procCollection.deleteOne({ _id: new ObjectId(req.params.id) });
+      res.send(result);
+    });
+
+    // admin: সব subscription request
+    app.get('/subscription', verifyToken, verifyAdmin, async (req, res) => {
+      const result = await subCollection.find({}).sort({ createdAt: -1 }).toArray();
+      res.send(result);
+    });
+
+    // admin: approve
+    app.patch('/subscription/:id/approve', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Request not found' });
+      const admin = await usersCollection.findOne({ email: req.decoded.email }, CI_OPT);
+      const item = {
+        status: 'Approved',
+        approvedAt: new Date(),
+        approvedBy: { name: admin?.name || '', email: req.decoded.email },
+      };
+      const r = await subCollection.updateOne({ _id: new ObjectId(req.params.id), status: 'Request' }, { $set: item });
+      if (!r.matchedCount) {
+        const ex = await subCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { _id: 1 } });
+        return res.status(ex ? 409 : 404).send({ message: ex ? 'Already processed!' : 'Request not found' });
+      }
+      res.send({ success: true, item });
+    });
+
+    // admin: delete
+    app.patch('/subscription/:id/reject', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Request not found' });
+      const admin = await usersCollection.findOne({ email: req.decoded.email }, CI_OPT);
+      const item = {
+        status: 'Rejected',
+        rejectedAt: new Date(),
+        rejectedBy: { name: admin?.name || '', email: req.decoded.email },
+      };
+      const r = await subCollection.updateOne({ _id: new ObjectId(req.params.id), status: 'Request' }, { $set: item });
+      if (!r.matchedCount) {
+        const ex = await subCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { _id: 1 } });
+        return res.status(ex ? 409 : 404).send({ message: ex ? 'Already processed!' : 'Request not found' });
+      }
+      res.send({ success: true, item });
+    });
+
+    app.delete('/subscription/:id', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Request not found' });
+      const result = await subCollection.deleteOne({ _id: new ObjectId(req.params.id) });
+      res.send(result);
     });
 
     // ===== বাকি সব API সুরক্ষিত (PROTECT_API=true হলে চালু হবে) =====
