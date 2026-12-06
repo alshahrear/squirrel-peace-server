@@ -722,6 +722,20 @@ async function run() {
       return Number.isInteger(n) && n >= 1 && n <= 1000 ? n : null;
     };
     const cleanWhatsapp = (v) => String(v || '').replace(/\D/g, '').slice(0, 20);
+    const SUB_PLAN_IDS = ['smart', 'growth', 'visionary'];
+    const DATE_RULE = /^\d{4}-\d{2}-\d{2}$/;
+    const parseSubInfo = (b) => {
+      const planId = String(b.planId || '').trim();
+      const startDate = String(b.startDate || '').trim();
+      const endDate = String(b.endDate || '').trim();
+      if (!planId && !startDate && !endDate) return { empty: true };
+      if (!SUB_PLAN_IDS.includes(planId)) return { error: 'Please select a valid package!' };
+      if (!DATE_RULE.test(startDate) || !DATE_RULE.test(endDate)) return { error: 'Start date and end date are required!' };
+      if (endDate < startDate) return { error: 'End date must be after start date!' };
+      const gd = Number(b.graceDays === undefined || b.graceDays === '' ? 7 : b.graceDays);
+      if (!Number.isInteger(gd) || gd < 0 || gd > 60) return { error: 'Grace days must be between 0 and 60!' };
+      return { planId, startDate, endDate, graceDays: gd };
+    };
     // staff সংখ্যা + dealer ১ জন > userLimit হলে limitExceeded
     const getLimitInfo = async (c) => {
       const limit = Number.isInteger(c.userLimit) && c.userLimit >= 1 ? c.userLimit : 10;
@@ -729,6 +743,37 @@ async function run() {
       const excess = Math.max(staffCount + 1 - limit, 0);
       return { userLimit: limit, staffCount, excess, limitExceeded: excess > 0 };
     };
+    // expire time = endDate এর দিন শেষ (Dhaka রাত ১২টা) + graceDays দিন
+    const subExpireMs = (c) => {
+      if (!c || !DATE_RULE.test(String(c.endDate || ''))) return null;
+      const g = Number.isInteger(c.graceDays) && c.graceDays >= 0 ? c.graceDays : 7;
+      return new Date(`${c.endDate}T00:00:00+06:00`).getTime() + (1 + g) * 86400000;
+    };
+    // expire হলে client নিজে নিজে inactive + logout
+    const expireDueClients = async () => {
+      try {
+        const list = await clientCollection
+          .find({ isActive: true, endDate: { $type: 'string' } }, { projection: { endDate: 1, graceDays: 1 } })
+          .toArray();
+        const now = Date.now();
+        for (const c of list) {
+          const t = subExpireMs(c);
+          if (t === null || t > now) continue;
+          await clientCollection.updateOne(
+            { _id: c._id, isActive: true },
+            {
+              $set: { isActive: false, login: 'no', statusChangedAt: new Date(), statusChangedBy: 'system:expired', lastLogoutAt: new Date(), lastLogoutReason: 'expired' },
+              $unset: { sessionId: '', sessions: '' },
+            }
+          );
+        }
+      } catch (e) {
+        console.error('expireDueClients failed:', e.message);
+      }
+    };
+    expireDueClients();
+    setInterval(expireDueClients, 20 * 1000).unref();
+
     const publicClient = (c) => {
       const { password, passwordHash, sessionId, sessions, dbName, ...rest } = c;
       return { ...rest, login: rest.login || 'no', userLimit: Number.isInteger(rest.userLimit) && rest.userLimit >= 1 ? rest.userLimit : 10 };
@@ -766,6 +811,10 @@ async function run() {
         if (parseUserLimit(body.userLimit) === null) {
           return res.status(400).json({ error: true, field: 'userLimit', message: 'User limit must be a whole number (minimum 1)' });
         }
+        const sub = parseSubInfo(body);
+        if (sub.error) {
+          return res.status(400).json({ error: true, field: 'subscription', message: sub.error });
+        }
         if (!PASSWORD_RULE.test(password)) {
           return res.status(400).json({ message: PASSWORD_MESSAGE });
         }
@@ -797,6 +846,7 @@ async function run() {
           dbName: makeDbName(slug),
           whatsapp: cleanWhatsapp(body.whatsapp),
           userLimit: parseUserLimit(body.userLimit),
+          ...(sub.empty ? {} : { planId: sub.planId, startDate: sub.startDate, endDate: sub.endDate, graceDays: sub.graceDays }),
           passwordHash: await hashPassword(password),
           login: 'no',
           createdAt: new Date()
@@ -848,6 +898,16 @@ async function run() {
         if (!current) return res.status(404).json({ message: 'Client not found' });
 
         const setDoc = { name, phone, email, address, isActive: body.isActive === true, whatsapp: cleanWhatsapp(body.whatsapp), userLimit: parseUserLimit(body.userLimit) };
+        const sub = parseSubInfo(body);
+        if (sub.error) {
+          return res.status(400).json({ error: true, field: 'subscription', message: sub.error });
+        }
+        if (!sub.empty) {
+          setDoc.planId = sub.planId;
+          setDoc.startDate = sub.startDate;
+          setDoc.endDate = sub.endDate;
+          setDoc.graceDays = sub.graceDays;
+        }
         if (current.isActive !== setDoc.isActive) { setDoc.statusChangedAt = new Date(); setDoc.statusChangedBy = req.decoded.email; }
 
         // slug/database একবার ঠিক হলে আর বদলানো যাবে না (data হারানো ঠেকাতে)
@@ -877,6 +937,13 @@ async function run() {
           unsetDoc.sessionId = '';
         }
         if (!setDoc.isActive && current.sessionId) { setDoc.lastLogoutAt = new Date(); setDoc.lastLogoutReason = 'inactive'; }
+        if (sub.empty) { unsetDoc.planId = ''; unsetDoc.startDate = ''; unsetDoc.endDate = ''; unsetDoc.graceDays = ''; }
+        {
+          const exp = sub.empty ? null : subExpireMs({ endDate: sub.endDate, graceDays: sub.graceDays });
+          if (setDoc.isActive && exp !== null && exp <= Date.now()) {
+            return res.status(400).json({ error: true, field: 'subscription', message: 'Package expired! Extend the end date first to activate.' });
+          }
+        }
         // inactive korle sathe sathe logout
         if (!setDoc.isActive) {
           setDoc.login = 'no';
@@ -1935,6 +2002,114 @@ async function run() {
     app.delete('/meet/:id', verifyToken, verifyAdmin, async (req, res) => {
       if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Meet not found' });
       const r = await meetCollection.deleteOne({ _id: new ObjectId(req.params.id) });
+      res.send(r);
+    });
+
+    // server সময় (সব device এ একই timer দেখানোর জন্য)
+    app.get('/server-time', (req, res) => {
+      res.set('Cache-Control', 'no-store');
+      res.send({ now: Date.now() });
+    });
+
+    // ===== Client Offer (control database এ save হয়) =====
+    const offerCollection = controlDb.collection('clientOffer');
+    offerCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    offerCollection.createIndex({ coupon: 1 }, { unique: true, partialFilterExpression: { coupon: { $type: 'string' } } }).catch(() => { });
+    const OFFER_PLAN_IDS = ['smart', 'growth', 'visionary'];
+    const OFFER_DATE_RULE = /^\d{4}-\d{2}-\d{2}$/;
+
+    const buildOffer = async (b, excludeId = null) => {
+      const name = typeof b?.name === 'string' ? b.name.trim().slice(0, 100) : '';
+      if (!name) return { error: 'Offer name is required!' };
+
+      const coupon = String(b?.coupon || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20);
+      if (coupon.length < 3) return { error: 'Coupon name is required (minimum 3 letters or numbers)!' };
+      const dup = await offerCollection.findOne(
+        { coupon, ...(excludeId && ObjectId.isValid(excludeId) ? { _id: { $ne: new ObjectId(excludeId) } } : {}) },
+        { projection: { _id: 1 } }
+      );
+      if (dup) return { error: 'This coupon name already exists!' };
+
+      const startDate = String(b?.startDate || '').trim();
+      const endDate = String(b?.endDate || '').trim();
+      if (!OFFER_DATE_RULE.test(startDate) || !OFFER_DATE_RULE.test(endDate)) return { error: 'Start date and end date are required!' };
+      if (endDate < startDate) return { error: 'End date must be after start date!' };
+
+      const ids = [...new Set((Array.isArray(b?.clientIds) ? b.clientIds : []).map(String).filter((id) => ObjectId.isValid(id)))].slice(0, 5000);
+      if (!ids.length) return { error: 'Select at least one client!' };
+      const found = await clientCollection
+        .find({ _id: { $in: ids.map((id) => new ObjectId(id)) } }, { projection: { name: 1, email: 1, phone: 1 } })
+        .toArray();
+      if (!found.length) return { error: 'Select at least one valid client!' };
+      const clients = found.map((c) => ({ clientId: String(c._id), name: c.name || '', email: c.email || '', phone: c.phone || '' }));
+
+      const discountType = b?.discountType === 'percent' ? 'percent' : 'amount';
+      const discountValue = Number(b?.discountValue);
+      if (!Number.isFinite(discountValue) || discountValue <= 0) return { error: 'Enter a valid discount!' };
+      if (discountType === 'percent' && discountValue > 100) return { error: 'Percent cannot be more than 100!' };
+      if (discountValue > 10000000) return { error: 'Discount is too large!' };
+
+      const plans = OFFER_PLAN_IDS.filter((p) => Array.isArray(b?.plans) && b.plans.includes(p));
+      if (!plans.length) return { error: 'Select at least one package!' };
+
+      let limit = null;
+      if (b?.limitType === 'limited') {
+        const n = Number(b?.limit);
+        if (!Number.isInteger(n) || n < 1 || n > 1000000) return { error: 'Enter a valid limit!' };
+        limit = n;
+      }
+
+      return { data: { name, coupon, startDate, endDate, clients, discountType, discountValue, plans, limit, isActive: b?.isActive !== false } };
+    };
+
+    // client: নিজের জন্য চালু offer (active + তারিখের মধ্যে + limit শেষ হয়নি)
+    app.get('/offer/my', verifyClientToken, async (req, res) => {
+      if (req.staff) return res.send([]);
+      const clientId = String(req.client._id);
+      const today = new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10); // Dhaka date
+      const list = await offerCollection
+        .find(
+          { isActive: true, 'clients.clientId': clientId, startDate: { $lte: today }, endDate: { $gte: today } },
+          { projection: { name: 1, discountType: 1, discountValue: 1, plans: 1, limit: 1, used: 1, startDate: 1, endDate: 1 } }
+        )
+        .sort({ createdAt: -1 })
+        .toArray();
+      res.send(list.filter((o) => !o.limit || (o.used || 0) < o.limit));
+    });
+
+    // admin: offer list
+    app.get('/offer', verifyToken, verifyAdmin, async (req, res) => {
+      const result = await offerCollection.find({}).sort({ createdAt: -1 }).toArray();
+      res.send(result);
+    });
+
+    // admin: নতুন offer তৈরি
+    app.post('/offer', verifyToken, verifyAdmin, async (req, res) => {
+      const built = await buildOffer(req.body);
+      if (built.error) return res.status(400).send({ message: built.error });
+      const doc = { ...built.data, used: 0, createdBy: await getMeetAdmin(req), createdAt: new Date() };
+      const r = await offerCollection.insertOne(doc);
+      res.send({ success: true, item: { ...doc, _id: r.insertedId } });
+    });
+
+    // admin: offer edit
+    app.put('/offer/:id', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Offer not found' });
+      const built = await buildOffer(req.body, req.params.id);
+      if (built.error) return res.status(400).send({ message: built.error });
+      const r = await offerCollection.updateOne(
+        { _id: new ObjectId(req.params.id) },
+        { $set: { ...built.data, editedBy: await getMeetAdmin(req), editedAt: new Date() } }
+      );
+      if (!r.matchedCount) return res.status(404).send({ message: 'Offer not found' });
+      const item = await offerCollection.findOne({ _id: new ObjectId(req.params.id) });
+      res.send({ success: true, item });
+    });
+
+    // admin: offer delete
+    app.delete('/offer/:id', verifyToken, verifyAdmin, async (req, res) => {
+      if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Offer not found' });
+      const r = await offerCollection.deleteOne({ _id: new ObjectId(req.params.id) });
       res.send(r);
     });
 
