@@ -2014,6 +2014,20 @@ async function run() {
     // ===== Client Offer (control database এ save হয়) =====
     const offerCollection = controlDb.collection('clientOffer');
     offerCollection.createIndex({ createdAt: -1 }).catch(() => { });
+    // End date পার হয়ে গেলে offer নিজে নিজে inactive হবে (Dhaka date)
+    const offerToday = () => new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
+    const expireOffers = async () => {
+      try {
+        await offerCollection.updateMany(
+          { isActive: true, endDate: { $lt: offerToday() } },
+          { $set: { isActive: false, statusChangedAt: new Date(), statusChangedBy: 'system:expired' } }
+        );
+      } catch (e) {
+        console.error('expireOffers failed:', e.message);
+      }
+    };
+    expireOffers();
+    setInterval(expireOffers, 60 * 1000).unref();
     offerCollection.createIndex({ coupon: 1 }, { unique: true, partialFilterExpression: { coupon: { $type: 'string' } } }).catch(() => { });
     const OFFER_PLAN_IDS = ['smart', 'growth', 'visionary'];
     const OFFER_DATE_RULE = /^\d{4}-\d{2}-\d{2}$/;
@@ -2052,6 +2066,9 @@ async function run() {
       const plans = OFFER_PLAN_IDS.filter((p) => Array.isArray(b?.plans) && b.plans.includes(p));
       if (!plans.length) return { error: 'Select at least one package!' };
 
+      const months = [...new Set((Array.isArray(b?.months) ? b.months : []).map(Number).filter((n) => Number.isInteger(n) && n >= 1 && n <= 12))].sort((a, c) => a - c);
+      if (!months.length) return { error: 'Select at least one month!' };
+
       let limit = null;
       if (b?.limitType === 'limited') {
         const n = Number(b?.limit);
@@ -2059,7 +2076,18 @@ async function run() {
         limit = n;
       }
 
-      return { data: { name, coupon, startDate, endDate, clients, discountType, discountValue, plans, limit, isActive: b?.isActive !== false } };
+      const wantActive = b?.isActive !== false;
+      if (wantActive && endDate < offerToday()) {
+        return { error: 'Offer ended! Extend the end date first to activate.' };
+      }
+      if (wantActive && limit && excludeId && ObjectId.isValid(excludeId)) {
+        const cur = await offerCollection.findOne({ _id: new ObjectId(excludeId) }, { projection: { used: 1 } });
+        if ((cur?.used || 0) >= limit) {
+          return { error: 'Limit already reached! Increase the limit to activate.' };
+        }
+      }
+
+      return { data: { name, coupon, startDate, endDate, clients, discountType, discountValue, plans, months, limit, isActive: wantActive } };
     };
 
     // client: নিজের জন্য চালু offer (active + তারিখের মধ্যে + limit শেষ হয়নি)
@@ -2069,16 +2097,43 @@ async function run() {
       const today = new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10); // Dhaka date
       const list = await offerCollection
         .find(
-          { isActive: true, 'clients.clientId': clientId, startDate: { $lte: today }, endDate: { $gte: today } },
-          { projection: { name: 1, discountType: 1, discountValue: 1, plans: 1, limit: 1, used: 1, startDate: 1, endDate: 1 } }
+          { isActive: true, 'clients.clientId': clientId, 'takenBy.clientId': { $ne: clientId }, startDate: { $lte: today }, endDate: { $gte: today } },
+          { projection: { name: 1, coupon: 1, months: 1, discountType: 1, discountValue: 1, plans: 1, limit: 1, used: 1, startDate: 1, endDate: 1 } }
         )
         .sort({ createdAt: -1 })
         .toArray();
-      res.send(list.filter((o) => !o.limit || (o.used || 0) < o.limit));
+
+      // client এর বর্তমান package (startDate → endDate) যে মাসগুলো কভার করে
+      const covered = new Set();
+      const cs = String(req.client.startDate || '');
+      const ce = String(req.client.endDate || '');
+      if (OFFER_DATE_RULE.test(cs) && OFFER_DATE_RULE.test(ce) && ce >= cs) {
+        let y = Number(cs.slice(0, 4));
+        let m = Number(cs.slice(5, 7));
+        const ey = Number(ce.slice(0, 4));
+        const em = Number(ce.slice(5, 7));
+        let guard = 0;
+        while ((y < ey || (y === ey && m <= em)) && guard++ < 24) {
+          covered.add(m);
+          m += 1;
+          if (m > 12) { m = 1; y += 1; }
+        }
+      }
+
+      res.send(
+        list.filter((o) => {
+          if (o.limit && (o.used || 0) >= o.limit) return false;
+          // offer এর সব month আগে থেকেই client এর package এ থাকলে offer দেখাবে না
+          const ms = Array.isArray(o.months) ? o.months : [];
+          if (ms.length && ms.every((x) => covered.has(x))) return false;
+          return true;
+        })
+      );
     });
 
     // admin: offer list
     app.get('/offer', verifyToken, verifyAdmin, async (req, res) => {
+      await expireOffers();
       const result = await offerCollection.find({}).sort({ createdAt: -1 }).toArray();
       res.send(result);
     });
@@ -2132,13 +2187,54 @@ async function run() {
     const SUB_METHODS = { bkash: 'bKash', nagad: 'Nagad', rocket: 'Rocket' };
     const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
-    // Dhaka time অনুযায়ী চলতি মাস থেকে count টা মাস ("YYYY-MM")
-    const subMonthList = (count) => {
-      const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit' }).formatToParts(new Date());
-      const y = Number(parts.find((p) => p.type === 'year').value);
-      const m = Number(parts.find((p) => p.type === 'month').value);
+    // ===== coupon যাচাই (client, তারিখ, package, একবার ব্যবহার, limit) =====
+    const checkCoupon = async (cl, couponRaw, planId) => {
+      const coupon = String(couponRaw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 20);
+      if (coupon.length < 3) return { error: 'সঠিক কুপন দিন!' };
+      if (!hasOwn(SUB_PLANS, planId)) return { error: 'Invalid package!' };
+      const pl = SUB_PLANS[planId];
+      const cid = String(cl._id);
+      const o = await offerCollection.findOne({ coupon });
+      if (!o || !(o.clients || []).some((c) => String(c.clientId) === cid)) return { error: 'এই কুপনটি আপনার জন্য প্রযোজ্য নয়!' };
+      const today = offerToday();
+      if (!o.isActive || o.startDate > today || o.endDate < today) return { error: 'এই কুপনের মেয়াদ নেই!' };
+      if (!(o.plans || []).includes(planId)) return { error: 'এই প্যাকেজে কুপনটি প্রযোজ্য নয়!' };
+      if ((o.takenBy || []).some((t) => String(t.clientId) === cid)) return { error: 'আপনি এই অফারটি আগেই নিয়েছেন!' };
+      if (await subCollection.findOne({ clientId: cid, couponCode: coupon, status: 'Request' }, { projection: { _id: 1 } })) {
+        return { error: 'এই কুপন দিয়ে আপনার একটি request আগে থেকেই আছে!' };
+      }
+      if (o.limit) {
+        const pending = await subCollection.countDocuments({ couponCode: coupon, status: 'Request' });
+        if ((o.used || 0) + pending >= o.limit) return { error: 'এই অফারের limit শেষ হয়ে গেছে!' };
+      }
+      const val = Number(o.discountValue) || 0;
+      const raw = o.discountType === 'percent' ? Math.round((pl.price * val) / 100) : val;
+      const discount = Math.min(Math.max(raw, 0), pl.price);
+      return { offer: o, coupon, original: pl.price, discount, final: pl.price - discount };
+    };
+
+    app.post('/subscription/coupon', mkLimiter(15 * 60 * 1000, 60, 'Too many attempts. Try again later.'), verifyClientToken, async (req, res) => {
+      if (req.staff || req.imp) return res.status(403).send({ message: 'forbidden access' });
+      const r = await checkCoupon(req.client, req.body?.coupon, String(req.body?.planId || ''));
+      if (r.error) return res.status(400).send({ message: r.error });
+      res.send({ coupon: r.coupon, name: r.offer.name, original: r.original, discount: r.discount, final: r.final });
+    });
+
+    // package এর End Date এর পরের মাস থেকে, End Date না থাকলে চলতি মাস থেকে count টা মাস ("YYYY-MM")
+    const subMonthList = (count, endDate) => {
+      let y;
+      let m; // 0 based month index
+      if (DATE_RULE.test(String(endDate || ''))) {
+        const [ey, em] = String(endDate).split('-').map(Number);
+        y = ey;
+        m = em; // em মানে End Date এর পরের মাস
+      } else {
+        const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Dhaka', year: 'numeric', month: '2-digit' }).formatToParts(new Date());
+        y = Number(parts.find((p) => p.type === 'year').value);
+        m = Number(parts.find((p) => p.type === 'month').value) - 1;
+      }
       return Array.from({ length: count }, (_, i) => {
-        const d = new Date(Date.UTC(y, m - 1 + i, 1));
+        const d = new Date(Date.UTC(y, m + i, 1));
         return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
       });
     };
@@ -2167,6 +2263,12 @@ async function run() {
       if (dup) return res.send({ success: true, duplicate: true });
 
       const plan = SUB_PLANS[planId];
+      const couponRaw = String(b.coupon || '').trim();
+      let couponRes = null;
+      if (couponRaw) {
+        couponRes = await checkCoupon(req.client, couponRaw, planId);
+        if (couponRes.error) return res.status(400).send({ message: couponRes.error });
+      }
       const invoiceNo = await makeSubInvoiceNo();
       const attemptId = String(b.attemptId || '');
       if (/^[A-Za-z0-9-]{8,60}$/.test(attemptId)) {
@@ -2187,8 +2289,18 @@ async function run() {
         planId,
         planName: plan.name,
         monthCount: plan.months,
-        monthList: subMonthList(plan.months),
-        amount: plan.price,
+        monthList: subMonthList(plan.months, req.client.endDate),
+        amount: couponRes ? couponRes.final : plan.price,
+        ...(couponRes
+          ? {
+            originalAmount: plan.price,
+            couponCode: couponRes.coupon,
+            couponName: couponRes.offer.name,
+            discountAmount: couponRes.discount,
+            discountType: couponRes.offer.discountType,
+            discountValue: couponRes.offer.discountValue,
+          }
+          : {}),
         method: SUB_METHODS[methodId],
         senderNumber,
         trxId,
@@ -2204,7 +2316,7 @@ async function run() {
       const list = await subCollection
         .find(
           { clientId: String(req.client._id) },
-          { projection: { invoiceNo: 1, planName: 1, monthCount: 1, amount: 1, method: 1, senderNumber: 1, trxId: 1, status: 1, createdAt: 1, approvedAt: 1 } }
+          { projection: { originalAmount: 1, couponCode: 1, discountAmount: 1, invoiceNo: 1, planName: 1, monthCount: 1, amount: 1, method: 1, senderNumber: 1, trxId: 1, status: 1, createdAt: 1, approvedAt: 1 } }
         )
         .sort({ createdAt: -1 })
         .toArray();
@@ -2329,6 +2441,112 @@ async function run() {
     });
 
     // admin: approve
+    app.post('/subscription/manual-coupon', verifyToken, verifyAdmin, async (req, res) => {
+      const cid = String(req.body?.clientId || '');
+      if (!ObjectId.isValid(cid)) return res.status(404).send({ message: 'Client not found' });
+      const cl = await clientCollection.findOne({ _id: new ObjectId(cid) });
+      if (!cl) return res.status(404).send({ message: 'Client not found' });
+      const r = await checkCoupon(cl, req.body?.coupon, String(req.body?.planId || ''));
+      if (r.error) return res.status(400).send({ message: r.error });
+      res.send({ coupon: r.coupon, name: r.offer.name, original: r.original, discount: r.discount, final: r.final });
+    });
+
+    app.post('/subscription/manual', verifyToken, verifyAdmin, async (req, res) => {
+      const b = req.body || {};
+      const cid = String(b.clientId || '');
+      if (!ObjectId.isValid(cid)) return res.status(404).send({ message: 'Client not found' });
+      const cl = await clientCollection.findOne({ _id: new ObjectId(cid) });
+      if (!cl) return res.status(404).send({ message: 'Client not found' });
+
+      const planId = String(b.planId || '');
+      if (!hasOwn(SUB_PLANS, planId)) return res.status(400).send({ message: 'Invalid package!' });
+      const plan = SUB_PLANS[planId];
+
+      const months = [...new Set((Array.isArray(b.months) ? b.months : []).map(String).filter((x) => /^\d{4}-(0[1-9]|1[0-2])$/.test(x)))].sort();
+      if (!months.length || months.length > 12) return res.status(400).send({ message: 'Select at least one month!' });
+
+      const methodId = String(b.method || '');
+      let methodName = '';
+      let senderNumber = '';
+      let trxId = '';
+      if (hasOwn(SUB_METHODS, methodId)) {
+        methodName = SUB_METHODS[methodId];
+        senderNumber = String(b.senderNumber || '').replace(/\D/g, '');
+        if (!/^01\d{9,10}$/.test(senderNumber)) return res.status(400).send({ message: 'Invalid sender number!' });
+        trxId = String(b.trxId || '').trim().toUpperCase();
+        if (!/^[A-Z0-9]{6,20}$/.test(trxId)) return res.status(400).send({ message: 'Invalid transaction ID!' });
+        if (await subCollection.findOne({ trxId }, { projection: { _id: 1 } })) {
+          return res.status(400).send({ message: 'This transaction ID is already used!' });
+        }
+      } else if (methodId === 'cash') {
+        methodName = 'Cash';
+      } else if (methodId === 'others') {
+        methodName = String(b.otherMethod || '').trim().slice(0, 50);
+        if (!methodName) return res.status(400).send({ message: 'Enter the payment method!' });
+      } else {
+        return res.status(400).send({ message: 'Invalid payment method!' });
+      }
+
+      const couponRaw = String(b.coupon || '').trim();
+      let couponRes = null;
+      if (couponRaw) {
+        couponRes = await checkCoupon(cl, couponRaw, planId);
+        if (couponRes.error) return res.status(400).send({ message: couponRes.error });
+      }
+
+      const admin = await usersCollection.findOne({ email: req.decoded.email }, CI_OPT);
+      const adminInfo = { name: admin?.name || '', email: req.decoded.email };
+      const now = new Date();
+      const invoiceNo = await makeSubInvoiceNo();
+      const doc = {
+        invoiceNo,
+        clientId: String(cl._id),
+        dealerName: cl.name || '',
+        status: 'Approved',
+        manual: true,
+        name: cl.name || '',
+        role: 'Super Admin',
+        phone: cl.phone || '',
+        email: cl.email || '',
+        planId,
+        planName: plan.name,
+        monthCount: months.length,
+        monthList: months,
+        amount: couponRes ? couponRes.final : plan.price,
+        ...(couponRes
+          ? {
+            originalAmount: plan.price,
+            couponCode: couponRes.coupon,
+            couponName: couponRes.offer.name,
+            discountAmount: couponRes.discount,
+            discountType: couponRes.offer.discountType,
+            discountValue: couponRes.offer.discountValue,
+          }
+          : {}),
+        method: methodName,
+        senderNumber,
+        trxId,
+        note: '',
+        createdAt: now,
+        approvedAt: now,
+        approvedBy: adminInfo,
+        createdBy: adminInfo,
+      };
+      const result = await subCollection.insertOne(doc);
+
+      if (couponRes) {
+        await offerCollection.updateOne(
+          { coupon: couponRes.coupon, 'takenBy.clientId': { $ne: doc.clientId } },
+          { $inc: { used: 1 }, $push: { takenBy: { clientId: doc.clientId, subId: String(result.insertedId), discount: couponRes.discount || 0, at: new Date() } } }
+        );
+        await offerCollection.updateOne(
+          { coupon: couponRes.coupon, isActive: true, limit: { $type: 'number' }, $expr: { $gte: ['$used', '$limit'] } },
+          { $set: { isActive: false, statusChangedAt: new Date(), statusChangedBy: 'system:limit' } }
+        );
+      }
+      res.send({ success: true, item: { ...doc, _id: result.insertedId } });
+    });
+
     app.patch('/subscription/:id/approve', verifyToken, verifyAdmin, async (req, res) => {
       if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Request not found' });
       const admin = await usersCollection.findOne({ email: req.decoded.email }, CI_OPT);
@@ -2338,6 +2556,20 @@ async function run() {
         approvedBy: { name: admin?.name || '', email: req.decoded.email },
       };
       const r = await subCollection.updateOne({ _id: new ObjectId(req.params.id), status: 'Request' }, { $set: item });
+      if (r.matchedCount) {
+        const sd = await subCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { couponCode: 1, clientId: 1, discountAmount: 1 } });
+        if (sd?.couponCode) {
+          await offerCollection.updateOne(
+            { coupon: sd.couponCode, 'takenBy.clientId': { $ne: sd.clientId } },
+            { $inc: { used: 1 }, $push: { takenBy: { clientId: sd.clientId, subId: String(sd._id), discount: sd.discountAmount || 0, at: new Date() } } }
+          );
+          // limit পূর্ণ হলে offer নিজে নিজে inactive
+          await offerCollection.updateOne(
+            { coupon: sd.couponCode, isActive: true, limit: { $type: 'number' }, $expr: { $gte: ['$used', '$limit'] } },
+            { $set: { isActive: false, statusChangedAt: new Date(), statusChangedBy: 'system:limit' } }
+          );
+        }
+      }
       if (!r.matchedCount) {
         const ex = await subCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { _id: 1 } });
         return res.status(ex ? 409 : 404).send({ message: ex ? 'Already processed!' : 'Request not found' });
@@ -2364,7 +2596,19 @@ async function run() {
 
     app.delete('/subscription/:id', verifyToken, verifyAdmin, async (req, res) => {
       if (!ObjectId.isValid(req.params.id)) return res.status(404).send({ message: 'Request not found' });
+      const subDoc = await subCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { couponCode: 1, status: 1 } });
       const result = await subCollection.deleteOne({ _id: new ObjectId(req.params.id) });
+      if (result.deletedCount && subDoc?.status === 'Approved' && subDoc.couponCode) {
+        await offerCollection.updateOne(
+          { coupon: subDoc.couponCode, 'takenBy.subId': req.params.id },
+          { $inc: { used: -1 }, $pull: { takenBy: { subId: req.params.id } } }
+        );
+        // limit এর কারণে বন্ধ হওয়া offer, জায়গা খালি হলে আবার চালু
+        await offerCollection.updateOne(
+          { coupon: subDoc.couponCode, isActive: false, statusChangedBy: 'system:limit', endDate: { $gte: offerToday() }, limit: { $type: 'number' }, $expr: { $lt: ['$used', '$limit'] } },
+          { $set: { isActive: true, statusChangedAt: new Date(), statusChangedBy: 'system:limit-restore' } }
+        );
+      }
       res.send(result);
     });
 
