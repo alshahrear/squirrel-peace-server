@@ -722,6 +722,14 @@ async function run() {
       return Number.isInteger(n) && n >= 1 && n <= 1000 ? n : null;
     };
     const cleanWhatsapp = (v) => String(v || '').replace(/\D/g, '').slice(0, 20);
+    const cleanBiz = (v) => String(v || '').trim().slice(0, 100);
+    // undefined = পাঠানো হয়নি, '' = মুছে ফেলা, null = ভুল/বড় ছবি
+    const cleanLogo = (v) => {
+      if (v === undefined) return undefined;
+      if (v === '' || v === null) return '';
+      if (typeof v !== 'string' || v.length > 300000 || !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(v)) return null;
+      return v;
+    };
     const SUB_PLAN_IDS = ['smart', 'growth', 'visionary'];
     const DATE_RULE = /^\d{4}-\d{2}-\d{2}$/;
     const parseSubInfo = (b) => {
@@ -789,7 +797,11 @@ async function run() {
               staffCount = await client.db(c.dbName).collection('user').countDocuments({});
             } catch (e) { }
           }
-          return { ...publicClient(c), staffCount };
+          const pc = publicClient(c);
+          const hasLogo = !!pc.logo;
+          delete pc.logo;
+          delete pc.avatar;
+          return { ...pc, staffCount, hasLogo };
         })
       );
       res.send(withCount);
@@ -823,6 +835,10 @@ async function run() {
           return res.status(400).json({ error: true, field: 'slug', message: SLUG_MESSAGE });
         }
 
+        if (cleanLogo(body.logo) === null) {
+          return res.status(400).json({ error: true, field: 'logo', message: 'Logo is invalid or too large!' });
+        }
+
         const existingClient = await clientCollection.findOne(
           { $or: [{ phone }, { email }, { slug }] },
           CI
@@ -844,6 +860,8 @@ async function run() {
           isActive: body.isActive === true,
           slug,
           dbName: makeDbName(slug),
+          businessName: cleanBiz(body.businessName),
+          logo: cleanLogo(body.logo) || '',
           whatsapp: cleanWhatsapp(body.whatsapp),
           userLimit: parseUserLimit(body.userLimit),
           ...(sub.empty ? {} : { planId: sub.planId, startDate: sub.startDate, endDate: sub.endDate, graceDays: sub.graceDays }),
@@ -898,6 +916,12 @@ async function run() {
         if (!current) return res.status(404).json({ message: 'Client not found' });
 
         const setDoc = { name, phone, email, address, isActive: body.isActive === true, whatsapp: cleanWhatsapp(body.whatsapp), userLimit: parseUserLimit(body.userLimit) };
+        setDoc.businessName = cleanBiz(body.businessName);
+        const newLogo = cleanLogo(body.logo);
+        if (newLogo === null) {
+          return res.status(400).json({ error: true, field: 'logo', message: 'Logo is invalid or too large!' });
+        }
+        if (newLogo !== undefined) setDoc.logo = newLogo;
         const sub = parseSubInfo(body);
         if (sub.error) {
           return res.status(400).json({ error: true, field: 'subscription', message: sub.error });
@@ -1267,6 +1291,8 @@ async function run() {
           isStaff: true,
           slug: req.client.slug,
           dealerName: req.client.name,
+          businessName: req.client.businessName || '',
+          logo: req.client.logo || '',
           assignedCompanies: s.assignedCompanies || [],
           permissions: s.permissions || {},
           limitExceeded: limitInfo.limitExceeded,
@@ -1423,6 +1449,32 @@ async function run() {
       } catch (error) {
         console.error('Change password error:', error);
         res.status(500).json({ message: 'Failed to update password' });
+      }
+    });
+
+    // dealer nijer profile photo change
+    app.post('/client/change-avatar', mkLimiter(15 * 60 * 1000, 30, 'Too many attempts. Try again later.'), verifyClientToken, async (req, res) => {
+      try {
+        if (req.staff || req.imp) return res.status(403).json({ message: 'Only the dealer can change the photo.' });
+        const avatar = cleanLogo(req.body?.avatar);
+        if (avatar === undefined || avatar === null) return res.status(400).json({ message: 'Photo is invalid or too large!' });
+        await clientCollection.updateOne({ _id: req.client._id }, { $set: { avatar } });
+        res.send({ success: true });
+      } catch (error) {
+        res.status(500).json({ message: 'Failed to update photo' });
+      }
+    });
+
+    // dealer nijer logo change
+    app.post('/client/change-logo', mkLimiter(15 * 60 * 1000, 30, 'Too many attempts. Try again later.'), verifyClientToken, async (req, res) => {
+      try {
+        if (req.staff || req.imp) return res.status(403).json({ message: 'Only the dealer can change the logo.' });
+        const logo = cleanLogo(req.body?.logo);
+        if (logo === undefined || logo === null) return res.status(400).json({ message: 'Logo is invalid or too large!' });
+        await clientCollection.updateOne({ _id: req.client._id }, { $set: { logo } });
+        res.send({ success: true });
+      } catch (error) {
+        res.status(500).json({ message: 'Failed to update logo' });
       }
     });
 
