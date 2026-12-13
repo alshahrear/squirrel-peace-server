@@ -800,7 +800,6 @@ async function run() {
           const pc = publicClient(c);
           const hasLogo = !!pc.logo;
           delete pc.logo;
-          delete pc.avatar;
           return { ...pc, staffCount, hasLogo };
         })
       );
@@ -830,6 +829,10 @@ async function run() {
         if (!PASSWORD_RULE.test(password)) {
           return res.status(400).json({ message: PASSWORD_MESSAGE });
         }
+        const clientCode = String(body.clientCode || '').toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 30);
+        if (!clientCode) {
+          return res.status(400).json({ error: true, field: 'clientCode', message: 'Client ID is required (capital letters, numbers and hyphen only)!' });
+        }
         const slug = String(body.slug || '').trim().toLowerCase();
         if (!isValidSlug(slug)) {
           return res.status(400).json({ error: true, field: 'slug', message: SLUG_MESSAGE });
@@ -838,13 +841,17 @@ async function run() {
         if (cleanLogo(body.logo) === null) {
           return res.status(400).json({ error: true, field: 'logo', message: 'Logo is invalid or too large!' });
         }
+        if (cleanLogo(body.avatar) === null) {
+          return res.status(400).json({ error: true, field: 'avatar', message: 'Photo is invalid or too large!' });
+        }
 
+        const waNum = cleanWhatsapp(body.whatsapp);
         const existingClient = await clientCollection.findOne(
-          { $or: [{ phone }, { email }, { slug }] },
+          { $or: [{ phone }, { email }, { slug }, { clientCode }, ...(waNum ? [{ whatsapp: waNum }] : [])] },
           CI
         );
         if (existingClient) {
-          const field = existingClient.phone === phone ? 'phone' : existingClient.email === email ? 'email' : 'slug';
+          const field = existingClient.phone === phone ? 'phone' : existingClient.email === email ? 'email' : existingClient.slug === slug ? 'slug' : existingClient.clientCode === clientCode ? 'clientCode' : 'whatsapp';
           return res.status(400).json({
             error: true,
             field,
@@ -862,6 +869,8 @@ async function run() {
           dbName: makeDbName(slug),
           businessName: cleanBiz(body.businessName),
           logo: cleanLogo(body.logo) || '',
+          avatar: cleanLogo(body.avatar) || '',
+          clientCode,
           whatsapp: cleanWhatsapp(body.whatsapp),
           userLimit: parseUserLimit(body.userLimit),
           ...(sub.empty ? {} : { planId: sub.planId, startDate: sub.startDate, endDate: sub.endDate, graceDays: sub.graceDays }),
@@ -898,13 +907,18 @@ async function run() {
         if (password && !PASSWORD_RULE.test(password)) {
           return res.status(400).json({ message: PASSWORD_MESSAGE });
         }
+        const clientCode = String(body.clientCode || '').toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 30);
+        if (!clientCode) {
+          return res.status(400).json({ error: true, field: 'clientCode', message: 'Client ID is required (capital letters, numbers and hyphen only)!' });
+        }
 
+        const waNum = cleanWhatsapp(body.whatsapp);
         const existingClient = await clientCollection.findOne(
-          { _id: { $ne: new ObjectId(id) }, $or: [{ phone }, { email }] },
+          { _id: { $ne: new ObjectId(id) }, $or: [{ phone }, { email }, { clientCode }, ...(waNum ? [{ whatsapp: waNum }] : [])] },
           CI
         );
         if (existingClient) {
-          const field = existingClient.phone === phone ? 'phone' : 'email';
+          const field = existingClient.phone === phone ? 'phone' : existingClient.email === email ? 'email' : existingClient.clientCode === clientCode ? 'clientCode' : 'whatsapp';
           return res.status(400).json({
             error: true,
             field,
@@ -917,11 +931,17 @@ async function run() {
 
         const setDoc = { name, phone, email, address, isActive: body.isActive === true, whatsapp: cleanWhatsapp(body.whatsapp), userLimit: parseUserLimit(body.userLimit) };
         setDoc.businessName = cleanBiz(body.businessName);
+        setDoc.clientCode = clientCode;
         const newLogo = cleanLogo(body.logo);
         if (newLogo === null) {
           return res.status(400).json({ error: true, field: 'logo', message: 'Logo is invalid or too large!' });
         }
         if (newLogo !== undefined) setDoc.logo = newLogo;
+        const newAvatar = cleanLogo(body.avatar);
+        if (newAvatar === null) {
+          return res.status(400).json({ error: true, field: 'avatar', message: 'Photo is invalid or too large!' });
+        }
+        if (newAvatar !== undefined) setDoc.avatar = newAvatar;
         const sub = parseSubInfo(body);
         if (sub.error) {
           return res.status(400).json({ error: true, field: 'subscription', message: sub.error });
