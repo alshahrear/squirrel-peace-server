@@ -2886,7 +2886,7 @@ async function run() {
       ...Object.fromEntries(
         [
           'stock_report_current', 'stock_report_damage_daily', 'stock_report_damage_summery',
-          'stock_report_dam_return', 'stock_report_dam_return_summery',
+          'stock_report_dam_return', 'stock_report_dam_return_summery', 'stock_report_alert',
         ].map((k) => [k, { reads: FIN_READ }])
       ),
       ...Object.fromEntries(
