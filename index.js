@@ -1485,6 +1485,75 @@ async function run() {
       }
     });
 
+    // dealer nijer profile edit (subdomain, client ID, package, status bodlano jay na)
+    app.post('/client/update-profile', mkLimiter(15 * 60 * 1000, 30, 'Too many attempts. Try again later.'), verifyClientToken, async (req, res) => {
+      try {
+        if (req.staff || req.imp) return res.status(403).json({ message: 'Only the dealer can edit the profile.' });
+
+        const body = req.body || {};
+        const name = String(body.name || '').trim().slice(0, 100);
+        const businessName = cleanBiz(body.businessName);
+        const email = String(body.email || '').trim().toLowerCase().slice(0, 150);
+        const phone = String(body.phone || '').replace(/\D/g, '').slice(0, 20);
+        const whatsapp = cleanWhatsapp(body.whatsapp);
+        const address = String(body.address || '').trim().slice(0, 300);
+
+        if (!name || !phone || !email || !address) {
+          return res.status(400).json({ message: 'Name, email, phone and address are required!' });
+        }
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          return res.status(400).json({ message: 'A valid email is required!' });
+        }
+
+        const existing = await clientCollection.findOne(
+          { _id: { $ne: req.client._id }, $or: [{ phone }, { email }, ...(whatsapp ? [{ whatsapp }] : [])] },
+          CI
+        );
+        if (existing) {
+          const field = existing.phone === phone ? 'phone' : existing.email === email ? 'email' : 'whatsapp';
+          return res.status(400).json({ message: `This ${field} is already used by another account!` });
+        }
+
+        if (email !== String(req.client.email || '').toLowerCase()) {
+          const key = String(req.client._id);
+          const fail = changePassFails.get(key);
+          if (fail && fail.lockUntil && Date.now() < fail.lockUntil) {
+            return res.status(429).json({ message: 'Too many attempts. Try again later.' });
+          }
+
+          const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+          let ok = false;
+          if (currentPassword && currentPassword.length <= 128) {
+            if (req.client.passwordHash) ok = await verifyPasswordHash(currentPassword, req.client.passwordHash);
+            else if (typeof req.client.password === 'string') ok = safeEqual(currentPassword, req.client.password);
+          }
+          if (!ok) {
+            const cur = fail || { count: 0, lockUntil: 0 };
+            cur.count += 1;
+            if (cur.count >= 5) {
+              cur.lockUntil = Date.now() + 15 * 60 * 1000;
+              cur.count = 0;
+            }
+            changePassFails.set(key, cur);
+            return res.status(400).json({ message: 'Current password is incorrect!' });
+          }
+          changePassFails.delete(key);
+
+          if (req.client.dbName) {
+            const staffDup = await client.db(req.client.dbName).collection('user').findOne({ email }, CI);
+            if (staffDup) return res.status(400).json({ message: 'This email is already used by one of your users!' });
+          }
+        }
+
+        const profile = { name, businessName, email, phone, whatsapp, address };
+        await clientCollection.updateOne({ _id: req.client._id }, { $set: profile });
+        res.send({ success: true, profile });
+      } catch (error) {
+        console.error('Update profile error:', error);
+        res.status(500).json({ message: 'Failed to update profile' });
+      }
+    });
+
     // dealer nijer logo change
     app.post('/client/change-logo', mkLimiter(15 * 60 * 1000, 30, 'Too many attempts. Try again later.'), verifyClientToken, async (req, res) => {
       try {
@@ -7285,6 +7354,49 @@ async function run() {
     // SR role এর staff হলে তার id (নাহলে null = সব দেখবে)
     const srOnlyId = (req) =>
       req.staff && String(req.staff.role || '').trim().toLowerCase() === 'sr' ? String(req.staff._id) : null;
+
+    // customer এর সবচেয়ে বেশি নেওয়া product (শুধু Delivered order, return বাদ দিয়ে)
+    // এই route অবশ্যই '/sales/:id' এর আগে থাকতে হবে
+    app.get('/sales/top-products', async (req, res) => {
+      const customerId = String(req.query.customerId || '');
+      if (!customerId) return res.send([]);
+
+      const list = await salesCollection
+        .find({ customerId, status: 'Delivered' }, { projection: { items: 1, returnHistory: 1 } })
+        .toArray();
+
+      const map = new Map();
+      const get = (id) => {
+        const key = String(id);
+        if (!map.has(key)) map.set(key, { productId: key, qty: 0, times: 0 });
+        return map.get(key);
+      };
+
+      list.forEach((s) => {
+        const seen = new Set();
+        (s.items || []).forEach((it) => {
+          const qty = toNum(it.totalPcs);
+          if (!it.productId || qty <= 0) return;
+          const row = get(it.productId);
+          row.qty += qty;
+          if (!seen.has(row.productId)) {
+            row.times += 1;
+            seen.add(row.productId);
+          }
+        });
+        (s.returnHistory || []).forEach((r) => {
+          (r.items || []).forEach((it) => {
+            if (it.productId) get(it.productId).qty -= toNum(it.returnTotalQty);
+          });
+        });
+      });
+
+      res.send(
+        [...map.values()]
+          .filter((x) => x.qty > 0)
+          .sort((a, b) => b.qty - a.qty || b.times - a.times)
+      );
+    });
 
     app.get('/sales', async (req, res) => {
       const sid = srOnlyId(req);
