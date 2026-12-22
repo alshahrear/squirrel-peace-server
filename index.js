@@ -1311,6 +1311,7 @@ async function run() {
           isStaff: true,
           slug: req.client.slug,
           dealerName: req.client.name,
+          dealerAddress: req.client.address || '',
           businessName: req.client.businessName || '',
           logo: req.client.logo || '',
           assignedCompanies: s.assignedCompanies || [],
