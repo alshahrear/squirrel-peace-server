@@ -7358,6 +7358,33 @@ async function run() {
 
     // customer এর সবচেয়ে বেশি নেওয়া product (শুধু Delivered order, return বাদ দিয়ে)
     // এই route অবশ্যই '/sales/:id' এর আগে থাকতে হবে
+    // protita product er shesh order er dor (ei route o '/sales/:id' er age thakbe)
+    app.get('/sales/last-prices', async (req, res) => {
+      const ids = String(req.query.productIds || '').split(',').filter(Boolean).slice(0, 100);
+      const excludeId = String(req.query.excludeId || '');
+      const result = {};
+      await Promise.all(
+        ids.map(async (pid) => {
+          // shudhu ei customer er last dor chaile query te customerId o jog korte hobe
+          const q = { 'items.productId': pid };
+          if (ObjectId.isValid(excludeId)) q._id = { $ne: new ObjectId(excludeId) };
+          const sale = await salesCollection.findOne(q, { sort: { createdAt: -1 }, projection: { items: 1 } });
+          const it = (sale?.items || []).find((i) => String(i.productId) === pid);
+          if (!it) return;
+          result[pid] = {
+            unit: it.unit,
+            subUnit: it.subUnit,
+            parentMode: it.parentMode === true,
+            pcsPerUnit: toNum(it.pcsPerUnit),
+            sellPriceUnit: toNum(it.sellPriceUnit),
+            sellPriceSub: toNum(it.sellPriceSub),
+            sellPricePcs: toNum(it.sellPricePcs),
+          };
+        })
+      );
+      res.send(result);
+    });
+
     app.get('/sales/top-products', async (req, res) => {
       const customerId = String(req.query.customerId || '');
       if (!customerId) return res.send([]);
