@@ -2878,7 +2878,7 @@ async function run() {
     const SALES_FORM_READ = [...FIN_READ, '/bulk-return-stock'];
 
     const PERMISSION_MODULES = {
-      dashboard: { reads: [] },
+      dashboard: { reads: [...FIN_READ, '/bulk-return-stock'] },
       wholesale: { apis: ['/sales'], reads: [...SALES_FORM_READ, '/sales-sr-target'] },
       create_order: { apis: ['/sales'], reads: SALES_FORM_READ },
       sales_return: { apis: ['/sales'], reads: SALES_FORM_READ },
@@ -3071,7 +3071,9 @@ async function run() {
         if (!mod || !acts.includes('get')) continue;
         hasAny = true;
         if (acts.includes(action) && pathMatch(req.path, mod.apis)) { granted = true; break; }
-        if (action === 'get' && pathMatch(req.path, mod.reads)) { granted = true; break; }
+        const isSrDash = key === 'dashboard' && String(req.staff.role || '').trim().toLowerCase() === 'sr';
+        const reads = isSrDash ? ['/sales', '/sr-dashboard'] : mod.reads;
+        if (action === 'get' && pathMatch(req.path, reads)) { granted = true; break; }
       }
       if (!granted && hasAny && action === 'get' && pathMatch(req.path, LOOKUP_READ)) granted = true;
       return granted ? next() : deny();
@@ -4889,6 +4891,62 @@ async function run() {
 
 
     // Sales SR Target related APIs
+
+    // SR dashboard: নিজের চলতি মাসের target ও progress
+    app.get('/sr-dashboard/target', async (req, res) => {
+      const sid = srOnlyId(req);
+      if (!sid) return res.send({ target: null });
+
+      const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
+      const month = today.slice(0, 7);
+      const target = await SalesSrTargetCollection.findOne({ srId: sid, targetMonth: month });
+      if (!target) return res.send({ target: null });
+
+      const [y, m] = month.split('-').map(Number);
+      const daysInMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      const names = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+      const dateParts = (value) => {
+        const part = String(value || '').split(',')[0].trim();
+        let yy, mm, dd;
+        if (part.includes('/')) [dd, mm, yy] = part.split('/').map(Number);
+        else if (/^\d{4}-\d{2}-\d{2}/.test(part)) [yy, mm, dd] = part.slice(0, 10).split('-').map(Number);
+        else {
+          const bits = part.split(/\s+/);
+          if (bits.length < 3) return null;
+          dd = Number(bits[0]);
+          mm = names[bits[1].slice(0, 3).toLowerCase()];
+          yy = Number(bits[2]);
+        }
+        return yy && mm && dd ? { month: `${yy}-${String(mm).padStart(2, '0')}`, day: dd } : null;
+      };
+      const grandOf = (o) => {
+        const after = toNum(o.subTotal) - toNum(o.productWiseDiscount);
+        const overall = o.overallDiscountValue !== undefined && o.overallDiscountValue !== null
+          ? toNum(o.overallDiscountValue)
+          : o.overallDiscountType === 'percent' ? (after * toNum(o.overallDiscount)) / 100 : toNum(o.overallDiscount);
+        const adj = toNum(o.adjustment?.amount);
+        return after - overall + (o.adjustment?.type === '-' ? -adj : adj);
+      };
+
+      const orders = await salesCollection.find({ srId: sid, status: 'Delivered' }).toArray();
+      const daily = Array(daysInMonth).fill(0);
+      let orderCount = 0;
+      orders.forEach((o) => {
+        const d = dateParts(o.orderDate);
+        if (!d || d.month !== month || d.day > daysInMonth) return;
+        daily[d.day - 1] += grandOf(o);
+        orderCount += 1;
+      });
+
+      res.send({
+        target: { amount: toNum(target.targetAmount), note: target.note || '' },
+        month,
+        today: Number(today.slice(8, 10)),
+        daysInMonth,
+        daily,
+        orderCount,
+      });
+    });
 
     // Get all SR targets (newest first)
     app.get('/sales-sr-target', async (req, res) => {
