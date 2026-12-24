@@ -14,6 +14,8 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getAuth } = require('firebase-admin/auth');
 const { MongoClient, ServerApiVersion, ObjectId, } = require('mongodb');
 require('dotenv').config();
+const webpush = require('web-push');
+webpush.setVapidDetails(process.env.VAPID_SUBJECT, process.env.VAPID_PUBLIC_KEY, process.env.VAPID_PRIVATE_KEY);
 const REQUIRED_ENV = [
   'FIREBASE_SERVICE_ACCOUNT',
   'DB_USER',
@@ -951,6 +953,10 @@ async function run() {
           setDoc.startDate = sub.startDate;
           setDoc.endDate = sub.endDate;
           setDoc.graceDays = sub.graceDays;
+          // আগের মেয়াদের চেয়ে date বাড়ালে notification এর জন্য record রাখা
+          if (current.endDate && sub.endDate > current.endDate) {
+            setDoc.planExtend = { from: current.endDate, to: sub.endDate, planId: sub.planId, at: new Date() };
+          }
         }
         if (current.isActive !== setDoc.isActive) { setDoc.statusChangedAt = new Date(); setDoc.statusChangedBy = req.decoded.email; }
 
@@ -981,7 +987,8 @@ async function run() {
           unsetDoc.sessionId = '';
         }
         if (!setDoc.isActive && current.sessionId) { setDoc.lastLogoutAt = new Date(); setDoc.lastLogoutReason = 'inactive'; }
-        if (sub.empty) { unsetDoc.planId = ''; unsetDoc.startDate = ''; unsetDoc.endDate = ''; unsetDoc.graceDays = ''; }
+        if (sub.empty) { unsetDoc.planId = ''; unsetDoc.startDate = ''; unsetDoc.endDate = ''; unsetDoc.graceDays = ''; unsetDoc.planExtend = ''; }
+        else if (current.endDate && sub.endDate < current.endDate) unsetDoc.planExtend = '';
         {
           const exp = sub.empty ? null : subExpireMs({ endDate: sub.endDate, graceDays: sub.graceDays });
           if (setDoc.isActive && exp !== null && exp <= Date.now()) {
@@ -1292,6 +1299,77 @@ async function run() {
         },
       });
     });
+
+    // ===== notification seen (account অনুযায়ী, সব device এ একই) =====
+    const notifSeenCollection = controlDb.collection('notifSeen');
+    const notifKey = (req) => (req.staff ? `s:${req.staff._id}` : `d:${req.client._id}`);
+
+    app.get('/client/notif-seen', verifyClientToken, async (req, res) => {
+      const doc = await notifSeenCollection.findOne({ _id: notifKey(req) });
+      res.send({ ts: doc?.ts || 0, ids: doc?.ids || [] });
+    });
+
+    app.post('/client/notif-seen', verifyClientToken, async (req, res) => {
+      if (req.imp) return res.send({ success: true });
+      const ts = Math.min(Math.max(Number(req.body?.ts) || 0, 0), Date.now());
+      const ids = (Array.isArray(req.body?.ids) ? req.body.ids : [])
+        .filter((x) => typeof x === 'string' && x.length <= 120)
+        .slice(-300);
+      const _id = notifKey(req);
+      const doc = await notifSeenCollection.findOne({ _id });
+      const merged = [...new Set([...(doc?.ids || []), ...ids])].slice(-300);
+      await notifSeenCollection.updateOne(
+        { _id },
+        { $max: { ts }, $set: { ids: merged, updatedAt: new Date() } },
+        { upsert: true }
+      );
+      res.send({ success: true });
+    });
+
+    // ===== Phone push notification =====
+    const pushCollection = controlDb.collection('pushSub');
+
+    app.get('/client/push/key', verifyClientToken, (req, res) => res.send({ key: process.env.VAPID_PUBLIC_KEY }));
+
+    app.post('/client/push/subscribe', verifyClientToken, async (req, res) => {
+      if (req.imp) return res.send({ success: true });
+      const sub = req.body?.subscription;
+      if (!String(sub?.endpoint || '').startsWith('https://') || !sub?.keys?.auth) {
+        return res.status(400).send({ message: 'Invalid subscription' });
+      }
+      const sid = jwt.decode(req.headers.authorization.split(' ')[1])?.sid;
+      await pushCollection.updateOne(
+        { _id: sub.endpoint },
+        { $set: { sub, sid, clientId: String(req.client._id), staffId: req.staff ? String(req.staff._id) : null } },
+        { upsert: true }
+      );
+      res.send({ success: true });
+    });
+
+    // module না দিলে শুধু dealer পাবে
+    const sendPush = async (clientId, data, { module, email, staffIds, dealer = true } = {}) => {
+      try {
+        const c = await clientCollection.findOne({ _id: new ObjectId(String(clientId)) });
+        if (!c || c.isActive !== true) return;
+        const list = await pushCollection.find({ clientId: String(c._id) }).toArray();
+        await Promise.all(list.map(async (d) => {
+          if (d.staffId) {
+            const s = module ? await loadStaff(c, d) : null;
+            if (!s || !(s.permissions?.[module] || []).includes('get')) return;
+            if (email && s.email !== email) return;
+            if (staffIds && !staffIds.includes(d.staffId)) return;
+          } else if (!dealer || c.login !== 'yes' || !sidOk(c, d.sid)) return;
+          try {
+            await webpush.sendNotification(d.sub, JSON.stringify(data), { TTL: 24 * 3600, urgency: 'high' });
+          } catch (e) {
+            if (e.statusCode === 404 || e.statusCode === 410) await pushCollection.deleteOne({ _id: d._id });
+            else console.error('push failed:', e.statusCode, e.message);
+          }
+        }));
+      } catch (e) {
+        console.error('sendPush failed:', e.message);
+      }
+    };
 
     // client nijer live status (password chhara)
     app.get('/client/me', verifyClientToken, async (req, res) => {
@@ -1926,6 +2004,8 @@ async function run() {
         const ex = await supportCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { _id: 1 } });
         return res.status(ex ? 409 : 404).send({ message: ex ? 'Already replied!' : 'Message not found' });
       }
+      const msgDoc = await supportCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { clientId: 1, email: 1 } });
+      sendPush(msgDoc.clientId, { title: 'Support থেকে reply এসেছে', body: message.slice(0, 120), url: '/support' }, { module: 'support', email: msgDoc.email });
       res.send({ success: true, reply: publicReply(reply) });
     });
 
@@ -2037,15 +2117,19 @@ async function run() {
     // client / staff: নিজের জন্য চালু (Continue) meet আছে কিনা
     app.get('/meet/my', verifyClientToken, async (req, res) => {
       if (req.staff && !((req.staff.permissions || {}).support || []).includes('get')) {
-        return res.send({ active: false });
+        return res.send({ active: false, history: [] });
       }
       const clientId = String(req.client._id);
-      const q = { status: 'Continue' };
-      if (req.staff) q.clients = { $elemMatch: { clientId, 'staffs.staffId': String(req.staff._id) } };
-      else q['clients.clientId'] = clientId;
-      const m = await meetCollection.findOne(q, { sort: { createdAt: -1 }, projection: { link: 1, createdAt: 1 } });
-      if (!m) return res.send({ active: false });
-      res.send({ active: true, link: m.link, createdAt: m.createdAt });
+      const base = req.staff
+        ? { clients: { $elemMatch: { clientId, 'staffs.staffId': String(req.staff._id) } } }
+        : { 'clients.clientId': clientId };
+      const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+      const [m, history] = await Promise.all([
+        meetCollection.findOne({ ...base, status: 'Continue' }, { sort: { createdAt: -1 }, projection: { link: 1, createdAt: 1 } }),
+        // Close হলেও থাকবে, শুধু delete করলে চলে যাবে
+        meetCollection.find({ ...base, createdAt: { $gte: since } }, { projection: { status: 1, createdAt: 1 } }).sort({ createdAt: -1 }).toArray(),
+      ]);
+      res.send({ active: !!m, link: m?.link || '', createdAt: m?.createdAt || null, history });
     });
 
     // admin: সব client + তাদের staff
@@ -2097,6 +2181,7 @@ async function run() {
       if (conflictMsg) return res.status(400).send({ message: conflictMsg });
       const doc = { link, clients, status: 'Continue', setBy: await getMeetAdmin(req), createdAt: new Date() };
       const r = await meetCollection.insertOne(doc);
+      clients.forEach((c) => sendPush(c.clientId, { title: 'Online Meeting সেট করা হয়েছে', body: 'যোগ দিতে open করুন।', url: '/support' }, { module: 'support', staffIds: c.staffs.map((s) => s.staffId) }));
       res.send({ success: true, item: { ...doc, _id: r.insertedId } });
     });
 
@@ -2240,7 +2325,7 @@ async function run() {
       const list = await offerCollection
         .find(
           { isActive: true, 'clients.clientId': clientId, 'takenBy.clientId': { $ne: clientId }, startDate: { $lte: today }, endDate: { $gte: today } },
-          { projection: { name: 1, coupon: 1, months: 1, discountType: 1, discountValue: 1, plans: 1, limit: 1, used: 1, startDate: 1, endDate: 1 } }
+          { projection: { name: 1, coupon: 1, months: 1, discountType: 1, discountValue: 1, plans: 1, limit: 1, used: 1, startDate: 1, endDate: 1, createdAt: 1 } }
         )
         .sort({ createdAt: -1 })
         .toArray();
@@ -2286,6 +2371,9 @@ async function run() {
       if (built.error) return res.status(400).send({ message: built.error });
       const doc = { ...built.data, used: 0, createdBy: await getMeetAdmin(req), createdAt: new Date() };
       const r = await offerCollection.insertOne(doc);
+      if (doc.isActive && doc.startDate <= offerToday()) {
+        doc.clients.forEach((c) => sendPush(c.clientId, { title: 'নতুন অফার এসেছে 🎁', body: doc.name, url: '/subscription' }));
+      }
       res.send({ success: true, item: { ...doc, _id: r.insertedId } });
     });
 
@@ -2458,7 +2546,7 @@ async function run() {
       const list = await subCollection
         .find(
           { clientId: String(req.client._id) },
-          { projection: { originalAmount: 1, couponCode: 1, discountAmount: 1, invoiceNo: 1, planName: 1, monthCount: 1, amount: 1, method: 1, senderNumber: 1, trxId: 1, status: 1, createdAt: 1, approvedAt: 1 } }
+          { projection: { originalAmount: 1, couponCode: 1, discountAmount: 1, invoiceNo: 1, planName: 1, monthCount: 1, amount: 1, method: 1, senderNumber: 1, trxId: 1, status: 1, createdAt: 1, approvedAt: 1, rejectedAt: 1 } }
         )
         .sort({ createdAt: -1 })
         .toArray();
@@ -2699,6 +2787,8 @@ async function run() {
       };
       const r = await subCollection.updateOne({ _id: new ObjectId(req.params.id), status: 'Request' }, { $set: item });
       if (r.matchedCount) {
+        const paid = await subCollection.findOne({ _id: new ObjectId(req.params.id) });
+        sendPush(paid.clientId, { title: 'পেমেন্ট অ্যাপ্রুভ হয়েছে 🎉', body: `${paid.planName} • ৳${paid.amount}`, url: '/subscription' });
         const sd = await subCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { couponCode: 1, clientId: 1, discountAmount: 1 } });
         if (sd?.couponCode) {
           await offerCollection.updateOne(
@@ -2733,6 +2823,8 @@ async function run() {
         const ex = await subCollection.findOne({ _id: new ObjectId(req.params.id) }, { projection: { _id: 1 } });
         return res.status(ex ? 409 : 404).send({ message: ex ? 'Already processed!' : 'Request not found' });
       }
+      const rej = await subCollection.findOne({ _id: new ObjectId(req.params.id) });
+      sendPush(rej.clientId, { title: 'পেমেন্ট রিজেক্ট হয়েছে ❌', body: `${rej.planName} • ৳${rej.amount}`, url: '/subscription' });
       res.send({ success: true, item });
     });
 
@@ -2902,7 +2994,7 @@ async function run() {
       routes: { apis: ['/route'] },
       stock_purchase: { apis: ['/stock-purchase'], reads: FIN_READ },
       stock_products: { reads: FIN_READ },
-      stock_alert: { reads: FIN_READ },
+      stock_alert: { reads: [...FIN_READ, '/stock-alert'] },
       stock_adjustment: {
         apis: ['/stock-adjustment', '/adjustment-stock'],
         reads: FIN_READ,
@@ -3356,6 +3448,9 @@ async function run() {
     app.put('/feature/:key', async (req, res) => {
       try {
         const key = req.params.key;
+        if (key === 'orderNotification' && req.staff) {
+          return res.status(403).send({ message: 'forbidden access' });
+        }
         const enabled = req.body.enabled === true;
         const setFields = { key: key, enabled: enabled, updatedAt: new Date() };
         // value পাঠালে সেটাও save হবে (যেমন route / delivery man)
@@ -5049,7 +5144,82 @@ async function run() {
 
 
 
+    // ===== Stock alert notification =====
+    const stockAlertStateCollection = tenantCol('stockAlertState');
+
+    const checkStockAlert = async (clientId) => {
+      const release = await acquireTenantLock(`alert:${tenantStore.getStore().dbName}`);
+      try {
+        const [pools, products, purchases] = await Promise.all([
+          loadStockPools(),
+          productCollection.find().toArray(),
+          purchaseCollection.find({}, { projection: { phone: 1, companyContact: 1 } }).toArray(),
+        ]);
+        const phoneMap = new Map(purchases.map((p) => [String(p._id), p.phone || p.companyContact || '']));
+        const low = (v) => String(v || '').trim().toLowerCase();
+        const keyOfP = (n, c, p) => `${low(n)}|${low(c)}|${low(p)}`;
+        const byId = new Map(products.map((p) => [String(p._id), p]));
+        const byKey = new Map(products.map((p) => [keyOfP(p.productName, p.company, p.companyContact), p]));
+
+        const groups = new Map();
+        pools.forEach(({ b, paid, free }) => {
+          const key = keyOfP(b.productName, b.company, b.companyContact || phoneMap.get(String(b.purchaseId)));
+          if (!groups.has(key)) {
+            groups.set(key, { key, productName: String(b.productName || '').trim() || 'N/A', company: String(b.company || '').trim() || 'N/A', total: 0, ids: new Set() });
+          }
+          const g = groups.get(key);
+          g.total += paid + free;
+          if (b.productId) g.ids.add(String(b.productId));
+        });
+
+        const alerts = [];
+        groups.forEach(({ ids, ...g }) => {
+          const id = [...ids].find((i) => byId.has(i));
+          const master = id ? byId.get(id) : byKey.get(g.key);
+          if (!master || master.isActive === false) return;
+          const alertQty = toNum(master.alertQuantity);
+          if (alertQty <= 0 || g.total > alertQty) return;
+          const status = g.total <= 0 ? 'out' : g.total === alertQty ? 'level' : 'low';
+          alerts.push({ ...g, alertQty, status });
+        });
+
+        const old = await stockAlertStateCollection.find().toArray();
+        const oldMap = new Map(old.map((s) => [s._id, s]));
+        for (const a of alerts) {
+          const prev = oldMap.get(a.key);
+          if (prev?.status === a.status) {
+            a.since = prev.since;
+            continue;
+          }
+          a.since = Date.now();
+          await stockAlertStateCollection.updateOne({ _id: a.key }, { $set: { status: a.status, since: a.since } }, { upsert: true });
+          sendPush(clientId, { title: a.status === 'out' ? 'স্টক শেষ ⛔' : 'Stock Alert ⚠️', body: `${a.productName}: ${a.total} pcs`, url: '/stock-alert' }, { module: 'stock_alert' });
+        }
+        await stockAlertStateCollection.deleteMany({ _id: { $nin: alerts.map((a) => a.key) } });
+        return alerts;
+      } finally {
+        release();
+      }
+    };
+
+    // data বদলালেই stock check (app বন্ধ থাকলেও)
+    app.use((req, res, next) => {
+      if (req.method !== 'GET' && req.client) {
+        res.on('finish', () => {
+          if (res.statusCode >= 400) return;
+          tenantStore.run({ dbName: req.client.dbName }, () => checkStockAlert(req.client._id))
+            .catch((e) => console.error('stock check failed:', e.message));
+        });
+      }
+      next();
+    });
+
+    app.get('/stock-alert', async (req, res) => {
+      res.send(await checkStockAlert(req.client._id));
+    });
+
     // Product Related APIs
+
 
     // Get all products
     app.get('/product', async (req, res) => {
@@ -7381,6 +7551,20 @@ async function run() {
       );
     };
 
+    // notun order notification (2 din)
+    app.get('/order-notif', async (req, res) => {
+      if (req.staff) return res.status(403).send({ message: 'forbidden access' });
+      const since = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+      const list = await salesCollection
+        .find(
+          { createdAt: { $gte: since }, notifyDealer: true },
+          { projection: { customer: 1, orderNo: 1, invoiceNo: 1, payableAmount: 1, createdBy: 1, createdAt: 1 } }
+        )
+        .sort({ createdAt: -1 })
+        .toArray();
+      res.send(list);
+    });
+
     // sales related api
 
     // SR এর assign করা company ছাড়া অন্য company এর product দিয়ে order কাটা যাবে না
@@ -7532,6 +7716,9 @@ async function run() {
         if (srErr2) return res.status(400).send({ message: srErr2 });
       }
       if (item.status === 'Delivered') item.deliveredAt = item.createdAt;
+      // shudhu staff order katle, ar toggle OFF na thakle dealer notification pabe
+      const notifOff = await featureCollection.findOne({ key: 'orderNotification', enabled: false });
+      item.notifyDealer = !!req.staff && !notifOff;
       if ((item.damageItems || []).length > 0) item.damageAt = item.createdAt;
       let allocations = [];
       if (item.status === 'Delivered') {
@@ -7544,6 +7731,11 @@ async function run() {
       }
       const result = await salesCollection.insertOne(item);
       if (allocations.length > 0) await applyAllocations(allocations);
+      if (item.notifyDealer) {
+        res.on('finish', () => {
+          if (res.statusCode < 400) sendPush(req.client._id, { title: 'নতুন order এসেছে 🛒', body: `${item.customer || ''} • ${item.createdBy || ''}`, url: `/wholesale?order=${result.insertedId}` });
+        });
+      }
       if (result.insertedId) await syncSalesBulkFromOrder(String(result.insertedId));
       res.send(result);
     });
