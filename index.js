@@ -4898,7 +4898,8 @@ async function run() {
       if (!sid) return res.send({ target: null });
 
       const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dhaka' }).format(new Date());
-      const month = today.slice(0, 7);
+      const q = String(req.query.month || '');
+      const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(q) ? q : today.slice(0, 7);
       const target = await SalesSrTargetCollection.findOne({ srId: sid, targetMonth: month });
       if (!target) return res.send({ target: null });
 
