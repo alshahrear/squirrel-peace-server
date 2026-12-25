@@ -188,7 +188,13 @@ const logLogin = async (dbName, req, data) => {
     const col = client.db(dbName).collection('loginHistory');
     if (!ensuredHist.has(dbName)) {
       ensuredHist.add(dbName);
-      await col.createIndex({ at: 1 }, { expireAfterSeconds: 15 * 24 * 3600 }).catch(() => { });
+      const ttl = { expireAfterSeconds: 10 * 24 * 3600 };
+await col.createIndex({ at: 1 }, ttl)
+  .catch(async () => {
+    await col.dropIndex('at_1');
+    await col.createIndex({ at: 1 }, ttl);
+  })
+  .catch(() => { });
     }
     await col.insertOne({ at: new Date(), ip: ipOf(req), device: parseDevice(req.headers['user-agent']), ...data });
   } catch (e) { }
@@ -1371,6 +1377,39 @@ async function run() {
       }
     };
 
+    // ===== Admin push notification =====
+    const adminPushCollection = controlDb.collection('adminPush');
+    const ADMIN_MSG_URL = '/support-message'; // আপনার admin message page এর route দিন
+
+    app.get('/admin/push/key', verifyToken, verifyAdmin, (req, res) => res.send({ key: process.env.VAPID_PUBLIC_KEY }));
+
+    app.post('/admin/push/subscribe', verifyToken, verifyAdmin, async (req, res) => {
+      const sub = req.body?.subscription;
+      if (!String(sub?.endpoint || '').startsWith('https://') || !sub?.keys?.auth) {
+        return res.status(400).send({ message: 'Invalid subscription' });
+      }
+      await adminPushCollection.updateOne({ _id: sub.endpoint }, { $set: { sub, email: req.decoded.email } }, { upsert: true });
+      res.send({ success: true });
+    });
+
+    const sendAdminPush = async (data) => {
+      try {
+        const list = await adminPushCollection.find().toArray();
+        await Promise.all(list.map(async (d) => {
+          const u = await usersCollection.findOne({ email: d.email }, CI_OPT);
+          if (u?.role !== 'admin') return;
+          try {
+            await webpush.sendNotification(d.sub, JSON.stringify(data), { TTL: 24 * 3600, urgency: 'high' });
+          } catch (e) {
+            if (e.statusCode === 404 || e.statusCode === 410) await adminPushCollection.deleteOne({ _id: d._id });
+            else console.error('admin push failed:', e.statusCode, e.message);
+          }
+        }));
+      } catch (e) {
+        console.error('sendAdminPush failed:', e.message);
+      }
+    };
+
     // client nijer live status (password chhara)
     app.get('/client/me', verifyClientToken, async (req, res) => {
       const limitInfo = await getLimitInfo(req.client);
@@ -1879,6 +1918,7 @@ async function run() {
         attachments,
         createdAt: new Date(),
       });
+      sendAdminPush({ title: 'নতুন support message 💬', body: `${req.client.name || ''}: ${message.slice(0, 100)}`, url: ADMIN_MSG_URL });
       res.send({ success: true, insertedId: result.insertedId });
     });
 
@@ -2537,6 +2577,7 @@ async function run() {
         note: String(b.note || '').trim().slice(0, 500),
         createdAt: new Date(),
       });
+      sendAdminPush({ title: 'নতুন subscription request 💰', body: `${req.client.name || ''} • ${plan.name} • ৳${couponRes ? couponRes.final : plan.price}`, url: ADMIN_MSG_URL });
       res.send({ success: true, insertedId: result.insertedId });
     });
 
