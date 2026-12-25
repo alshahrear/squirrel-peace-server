@@ -655,7 +655,7 @@ async function run() {
       const query = { _id: new ObjectId(req.params.id) };
       const target = await usersCollection.findOne(query);
       if (!target) return res.status(404).send({ message: 'User not found' });
-      if (target.role === 'admin' && !requireActionToken(req, res)) return;
+      if (target.role === 'admin') return res.status(400).send({ message: 'আগে Remove Admin করুন, তারপর delete করুন।' });
       const result = await usersCollection.deleteOne(query);
       res.send(result);
     });
@@ -679,6 +679,9 @@ async function run() {
     })
 
     app.patch('/users/remove-admin/:id', verifyToken, verifyAdmin, async (req, res) => {
+      if ((await usersCollection.countDocuments({ role: 'admin' })) <= 1) {
+        return res.status(400).send({ message: 'কমপক্ষে ১ জন admin থাকতে হবে!' });
+      }
       if (!requireActionToken(req, res)) return;
       const id = req.params.id;
       const filter = { _id: new ObjectId(id) };
