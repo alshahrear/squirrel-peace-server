@@ -660,9 +660,14 @@ async function run() {
       res.send(result);
     });
 
+    const MAX_ADMINS = 3;
     app.patch('/users/admin/:id', verifyToken, verifyAdmin, async (req, res) => {
-      if (!requireActionToken(req, res)) return;
       const id = req.params.id;
+      const otherAdmins = await usersCollection.countDocuments({ role: 'admin', _id: { $ne: new ObjectId(id) } });
+      if (otherAdmins >= MAX_ADMINS) {
+        return res.status(400).send({ message: `সর্বোচ্চ ${MAX_ADMINS} জন admin রাখা যাবে! আগে একজনকে remove করুন।` });
+      }
+      if (!requireActionToken(req, res)) return;
       const filter = { _id: new ObjectId(id) };
       const updatedDoc = {
         $set: {
@@ -1379,7 +1384,7 @@ async function run() {
 
     // ===== Admin push notification =====
     const adminPushCollection = controlDb.collection('adminPush');
-    const ADMIN_MSG_URL = '/support-message'; // আপনার admin message page এর route দিন
+        const ADMIN_MSG_URL = '/client-panel?tab=message';
 
     app.get('/admin/push/key', verifyToken, verifyAdmin, (req, res) => res.send({ key: process.env.VAPID_PUBLIC_KEY }));
 
@@ -2577,7 +2582,7 @@ async function run() {
         note: String(b.note || '').trim().slice(0, 500),
         createdAt: new Date(),
       });
-      sendAdminPush({ title: 'নতুন subscription request 💰', body: `${req.client.name || ''} • ${plan.name} • ৳${couponRes ? couponRes.final : plan.price}`, url: ADMIN_MSG_URL });
+      sendAdminPush({ title: 'নতুন subscription request 💰', body: `${req.client.name || ''} • ${plan.name} • ৳${couponRes ? couponRes.final : plan.price}`, url: '/client-panel?tab=subscription' });
       res.send({ success: true, insertedId: result.insertedId });
     });
 
