@@ -62,6 +62,22 @@ process.on('uncaughtException', (e) => console.error('uncaughtException:', e));
 
 // middleware
 app.set('trust proxy', 1);
+// Render এ আসল client IP (Cloudflare header থেকে)
+app.use((req, res, next) => {
+  const real = String(req.headers['cf-connecting-ip'] || '').trim();
+  if (process.env.RENDER && require('net').isIP(real)) {
+    Object.defineProperty(req, 'ip', { value: real, configurable: true });
+  }
+  next();
+});
+app.set('case sensitive routing', true);
+
+// URL এর শেষের '/' বাদ, যাতে কোনো permission / stock / balance check এড়ানো না যায়
+app.use((req, res, next) => {
+  const [p, ...q] = req.url.split('?');
+  req.url = [p.replace(/\/+$/, '') || '/', ...q].join('?');
+  next();
+});
 
 // সব route এর async error নিজে ধরবে (ভুল ID দিলে request ঝুলে না থেকে error response যাবে)
 ['get', 'post', 'put', 'patch', 'delete'].forEach((m) => {
@@ -181,7 +197,21 @@ const addSess = (d, sid, req, max = MAX_DEVICES) => {
   return a;
 };
 const removeSess = (d, sid) => getSess(d).filter((x) => x.sid !== sid);
+const isPushEndpoint = (url) => {
+  try {
+    const u = new URL(String(url || ''));
+    return u.protocol === 'https:' && /(^|\.)(googleapis\.com|google\.com|mozilla\.com|mozaws\.net|windows\.com|apple\.com)$/.test(u.hostname);
+  } catch (e) { return false; }
+};
 const ensuredHist = new Set();
+const ensuredAudit = new Set();
+const ensureAuditTtl = (dbName) => {
+  if (ensuredAudit.has(dbName)) return;
+  ensuredAudit.add(dbName);
+  client.db(dbName).collection('auditLog')
+    .createIndex({ at: 1 }, { expireAfterSeconds: 30 * 24 * 3600 })
+    .catch(() => ensuredAudit.delete(dbName));
+};
 const logLogin = async (dbName, req, data) => {
   try {
     if (!dbName) return;
@@ -266,6 +296,7 @@ app.use((req, res, next) => {
     res.on('finish', () => {
       if (res.statusCode < 400) {
         if (req.versionDb) client.db(req.versionDb).collection('auditLog').insertOne({ at: new Date(), by: req.imp ? { type: 'admin-impersonation', email: req.imp, as: req.staff ? String(req.staff._id) : 'dealer' } : req.staff ? { type: 'staff', id: String(req.staff._id), name: req.staff.name, role: req.staff.role } : { type: 'dealer', id: String(req.client?._id || '') }, method: req.method, path: String(req.originalUrl || '').split('?')[0], ip: req.ip }).catch(() => { });
+        if (req.versionDb) ensureAuditTtl(req.versionDb);
         client.db(req.versionDb || "squirrelDb").collection("meta")
           .updateOne({ _id: 'dataVersion' }, { $inc: { version: 1 } }, { upsert: true })
           .catch(() => { });
@@ -1348,7 +1379,7 @@ async function run() {
     app.post('/client/push/subscribe', verifyClientToken, async (req, res) => {
       if (req.imp) return res.send({ success: true });
       const sub = req.body?.subscription;
-      if (!String(sub?.endpoint || '').startsWith('https://') || !sub?.keys?.auth) {
+      if (!isPushEndpoint(sub?.endpoint) || !sub?.keys?.auth) {
         return res.status(400).send({ message: 'Invalid subscription' });
       }
       const sid = jwt.decode(req.headers.authorization.split(' ')[1])?.sid;
@@ -1393,7 +1424,7 @@ async function run() {
 
     app.post('/admin/push/subscribe', verifyToken, verifyAdmin, async (req, res) => {
       const sub = req.body?.subscription;
-      if (!String(sub?.endpoint || '').startsWith('https://') || !sub?.keys?.auth) {
+      if (!isPushEndpoint(sub?.endpoint) || !sub?.keys?.auth) {
         return res.status(400).send({ message: 'Invalid subscription' });
       }
       await adminPushCollection.updateOne({ _id: sub.endpoint }, { $set: { sub, email: req.decoded.email } }, { upsert: true });
@@ -1437,6 +1468,8 @@ async function run() {
           slug: req.client.slug,
           dealerName: req.client.name,
           dealerAddress: req.client.address || '',
+          dealerPhone: req.client.phone || '',
+          dealerEmail: req.client.email || '',
           businessName: req.client.businessName || '',
           logo: req.client.logo || '',
           assignedCompanies: s.assignedCompanies || [],
@@ -3432,6 +3465,39 @@ async function run() {
       return hit ? stockTx(req, res, next) : next();
     });
 
+    // ===== SR শুধু নিজের record দেখবে / বদলাবে =====
+    app.use(async (req, res, next) => {
+      const sid = srOnlyId(req);
+      if (!sid || req.method === 'OPTIONS') return next();
+      const m = req.path.match(/^\/(sales|sales-bulk-return|sales-damage|sales-due-payment|sales-sr-target)\/([a-f0-9]{24})(?:\/return\/[^/]+)?\/?$/i);
+      if (!m) return next();
+      const kind = m[1].toLowerCase();
+      const cols = {
+        'sales': salesCollection,
+        'sales-bulk-return': salesBulkReturnCollection,
+        'sales-damage': salesDamageCollection,
+        'sales-due-payment': SalesDuePaymentCollection,
+        'sales-sr-target': SalesSrTargetCollection,
+      };
+      try {
+        const doc = await cols[kind].findOne({ _id: new ObjectId(m[2]) });
+        if (!doc) return next();
+        let own = String(doc.createdById || '') === sid;
+        if (kind === 'sales-due-payment') own = own || String(doc.srId || '') === sid;
+        if (kind === 'sales-sr-target') {
+          own = String(doc.srId || '') === sid && (req.method !== 'PUT' || String(req.body?.srId) === sid);
+        }
+        if (!own && kind === 'sales-bulk-return' && ObjectId.isValid(String(doc.saleId || ''))) {
+          own = !!(await salesCollection.findOne({ _id: new ObjectId(String(doc.saleId)), createdById: sid }, { projection: { _id: 1 } }));
+        }
+        if (!own) return res.status(403).send({ message: 'এটা অন্য SR এর data, আপনার অনুমতি নেই!' });
+        if (req.method === 'PUT' && req.body) delete req.body.createdById;
+        next();
+      } catch (e) {
+        next(e);
+      }
+    });
+
     // contact related api
 
 
@@ -3737,32 +3803,8 @@ async function run() {
         bal += abN(p.payableAmount) < 0 ? paid : -paid;
       });
 
-      const cost = new Map(stk.map((b) => [String(b._id), abN(b.paidQty) > 0 ? abN(b.netCost) / abN(b.paidQty) : 0]));
-      bulk.forEach((r) => {
-        if (!payOk(r.payment) || abKey(r.payment.account || {}) !== key) return;
-        let stockTotal = 0;
-        let bulkTotal = 0;
-        (r.items || []).forEach((it) => {
-          const q = abN(it.totalPcs);
-          if (q <= 0) return;
-          (r.stockAllocations || [])
-            .filter((a) => String(a.productId) === String(it.productId) && (a.kind || (a.pool === 'paid' ? 'main' : 'free')) === 'main')
-            .forEach((a) => { stockTotal += (cost.get(String(a.batchId)) || 0) * abN(a.qty); });
-          bulkTotal += abN(it.buyPrice) * q;
-        });
-        bal += abR2(abN(r.payment.amount)) + abR2(bulkTotal - stockTotal);
-      });
-
-      dmgRet.forEach((r) => {
-        if (!payOk(r.payment) || abKey(r.payment.account || {}) !== key) return;
-        let profit = 0;
-        (r.items || []).forEach((it) => {
-          (it.costBreakdown || []).forEach((l) => {
-            if (l.est) return;
-            profit += abN(it.buyPrice) * abN(l.qty) - abN(l.amount);
-          });
-        });
-        bal += abR2(abN(r.payment.amount)) + abR2(profit);
+      [...bulk, ...dmgRet].forEach((r) => {
+        if (payOk(r.payment) && abKey(r.payment.account || {}) === key) bal += abR2(abN(r.payment.amount));
       });
 
       dueP.forEach((p) => {
@@ -7659,6 +7701,7 @@ async function run() {
         ids.map(async (pid) => {
           // shudhu ei customer er last dor chaile query te customerId o jog korte hobe
           const q = { 'items.productId': pid };
+          if (srOnlyId(req)) q.createdById = srOnlyId(req);
           if (ObjectId.isValid(excludeId)) q._id = { $ne: new ObjectId(excludeId) };
           const sale = await salesCollection.findOne(q, { sort: { createdAt: -1 }, projection: { items: 1 } });
           const it = (sale?.items || []).find((i) => String(i.productId) === pid);
@@ -7682,7 +7725,7 @@ async function run() {
       if (!customerId) return res.send([]);
 
       const list = await salesCollection
-        .find({ customerId, status: 'Delivered' }, { projection: { items: 1, returnHistory: 1 } })
+        .find({ customerId, status: 'Delivered', ...(srOnlyId(req) ? { createdById: srOnlyId(req) } : {}) }, { projection: { items: 1, returnHistory: 1 } })
         .toArray();
 
       const map = new Map();
@@ -7829,6 +7872,26 @@ async function run() {
 
       const existingSale = await salesCollection.findOne(query);
       let allocationsToApply = null;
+
+      // return থাকা delivered order এ পণ্য / পরিমাণ বদলানো যাবে না (stock মিলবে না)
+      if (existingSale && existingSale.status === 'Delivered' && (existingSale.returnHistory || []).length > 0) {
+        const qtySig = (items, freeItems) => {
+          const m = new Map();
+          const add = (k, q) => { if (q) m.set(k, (m.get(k) || 0) + q); };
+          (items || []).forEach((i) => {
+            add(`${i.productId}|main`, toNum(i.totalPcs));
+            add(`${i.productId}|free`, toNum(i.freeQty));
+          });
+          (freeItems || []).forEach((i) => add(`${i.productId}|others`, toNum(i.totalQty)));
+          return JSON.stringify([...m].sort());
+        };
+        const unset = unsetFields || [];
+        const newItems = unset.includes('items') ? [] : updatedData.items ?? existingSale.items;
+        const newFree = unset.includes('freeItems') ? [] : updatedData.freeItems ?? existingSale.freeItems;
+        if (qtySig(existingSale.items, existingSale.freeItems) !== qtySig(newItems, newFree)) {
+          return res.status(400).send({ message: 'এই order এ return আছে, তাই পণ্য বা পরিমাণ বদলানো যাবে না! আগে return delete করুন।' });
+        }
+      }
 
       if (existingSale && !existingSale.directSales && Array.isArray(updatedData.items)) {
         const srErr = await checkSrCompanies(updatedData.srId || existingSale.srId, updatedData.items, existingSale.items || []);
