@@ -834,6 +834,12 @@ async function run() {
       return { ...rest, login: rest.login || 'no', userLimit: Number.isInteger(rest.userLimit) && rest.userLimit >= 1 ? rest.userLimit : 10 };
     };
 
+    // ডিলারদের ছবি আলাদা (লিস্ট হালকা রাখার জন্য)
+    app.get('/client/avatars', verifyToken, verifyAdmin, async (req, res) => {
+      const list = await clientCollection.find({}, { projection: { avatar: 1 } }).toArray();
+      res.send(Object.fromEntries(list.filter((c) => c.avatar).map((c) => [String(c._id), c.avatar])));
+    });
+
     app.get('/client', verifyToken, verifyAdmin, async (req, res) => {
       const clients = await clientCollection.find().toArray();
       const withCount = await Promise.all(
@@ -847,6 +853,7 @@ async function run() {
           const pc = publicClient(c);
           const hasLogo = !!pc.logo;
           delete pc.logo;
+          if (req.query.light) delete pc.avatar;
           return { ...pc, staffCount, hasLogo };
         })
       );
@@ -1096,7 +1103,7 @@ async function run() {
     // ==========================================
     // ----- client login brute force protection -----
     const clientLoginFails = new Map(); // ip|email -> { count, lockUntil }
-    const CLIENT_MAX_FAILS = 5;
+    const CLIENT_MAX_FAILS = 7;
     const CLIENT_LOCK_TIME = 15 * 60 * 1000;
     setInterval(() => {
       const now = Date.now();
@@ -1220,63 +1227,8 @@ async function run() {
       });
     });
 
-    // admin: একবার-ব্যবহারযোগ্য code বানায় (৬০ সেকেন্ড)    // admin: dealer + staff এর login / session তথ্য (v1.8g)
-    app.get('/client/:id/login-info', verifyToken, verifyAdmin, async (req, res) => {
-      const id = req.params.id;
-      if (!ObjectId.isValid(id)) return res.status(404).send({ message: 'Client not found' });
-      const c = await clientCollection.findOne({ _id: new ObjectId(id) });
-      if (!c) return res.status(404).send({ message: 'Client not found' });
-      const now = new Date();
-      if (!c.dbName) return res.send({ now, users: [], history: [], failed24h: 0 });
-      const db = client.db(c.dbName);
-      const hcol = db.collection('loginHistory');
-      const staff = await db.collection('user').find({}, { projection: { password: 0, passwordHash: 0, permissions: 0 } }).toArray();
-      const history = await hcol.find({}).sort({ at: -1 }).limit(300).toArray();
-      const lastLogins = await hcol.aggregate([
-        { $match: { event: 'login' } },
-        { $sort: { at: -1 } },
-        { $group: { _id: '$userKey', ip: { $first: '$ip' }, device: { $first: '$device' } } },
-      ]).toArray();
-      const lm = new Map(lastLogins.map((x) => [x._id, x]));
-      const failed24h = await hcol.countDocuments({ event: 'failed', at: { $gte: new Date(Date.now() - 24 * 3600 * 1000) } });
-      const mk = (u, isDealer) => {
-        const key = isDealer ? 'dealer' : String(u._id);
-        const l = lm.get(key) || {};
-        return {
-          _id: String(u._id), userKey: key, isDealer,
-          name: u.name, email: u.email, phone: u.phone || '',
-          role: isDealer ? 'Super Admin' : u.role,
-          isActive: u.isActive === true,
-          login: u.sessionId ? 'yes' : 'no',
-          lastLoginAt: u.lastLoginAt || null,
-          lastActiveAt: u.lastActiveAt || null,
-          sessionStartedAt: u.sessionStartedAt || null,
-          lastLogoutAt: u.lastLogoutAt || null,
-          lastLogoutReason: u.lastLogoutReason || '',
-          loginCount: u.loginCount || 0,
-          passwordChangedAt: u.passwordChangedAt || null,
-          statusChangedAt: u.statusChangedAt || null,
-          statusChangedBy: u.statusChangedBy || '',
-          lastLoginIp: l.ip || '',
-          lastLoginDevice: l.device || '',
-        };
-      };
-      const users = [mk(c, true), ...staff.map((s) => mk(s, false))];
-      const nm = new Map(users.map((u) => [u.userKey, u]));
-      res.send({
-        now,
-        users,
-        failed24h,
-        history: history.map((h) => ({
-          ...h,
-          _id: String(h._id),
-          name: h.name || nm.get(h.userKey)?.name || '',
-          email: h.email || nm.get(h.userKey)?.email || '',
-        })),
-      });
-    });
-
     // admin: একবার-ব্যবহারযোগ্য code বানায় (৬০ সেকেন্ড)
+
     app.post('/client/impersonate', verifyToken, verifyAdmin, async (req, res) => {
       const clientId = String(req.body?.clientId || '');
       const staffId = req.body?.staffId ? String(req.body.staffId) : '';
@@ -1820,7 +1772,7 @@ async function run() {
         const key = `${getIp(req)}|${email}`;
         const fail = clientLoginFails.get(key);
         if (fail && fail.lockUntil && Date.now() < fail.lockUntil) {
-          return res.status(429).json({ message: 'Too many attempts. Try again later.' });
+          return res.status(429).json({ message: 'Too many attempts. Try again later.', retryAfter: Math.ceil((fail.lockUntil - Date.now()) / 1000) });
         }
 
         const reqSlugEarly = String(req.body?.slug || '').trim().toLowerCase();
@@ -3052,7 +3004,7 @@ async function run() {
     const SALES_FORM_READ = [...FIN_READ, '/bulk-return-stock'];
 
     const PERMISSION_MODULES = {
-      dashboard: { reads: [...FIN_READ, '/bulk-return-stock'] },
+      dashboard: { reads: [...FIN_READ, '/bulk-return-stock', '/dashboard-data'] },
       wholesale: { apis: ['/sales'], reads: [...SALES_FORM_READ, '/sales-sr-target'] },
       create_order: { apis: ['/sales'], reads: SALES_FORM_READ },
       sales_return: { apis: ['/sales'], reads: SALES_FORM_READ },
@@ -3145,7 +3097,7 @@ async function run() {
       user_assign: { apis: ['/user-permission'], reads: ['/user'] },
       user_role: { apis: ['/userRole'] },
       features: { apis: ['/feature'] },
-      subscription: { apis: ['/subscription'] },
+      // subscription: শুধু dealer (route নিজেই staff আটকায়)
       support: { apis: ['/support'] },
     };
 
@@ -5295,7 +5247,8 @@ async function run() {
 
     // data বদলালেই stock check (app বন্ধ থাকলেও)
     app.use((req, res, next) => {
-      if (req.method !== 'GET' && req.client) {
+      const stockChanged = /^\/(purchase|sales|purchase-bulk-return|sales-bulk-return|sales-bulk-return-resync|sales-damage|stock-adjustment|product|company)(\/|$)/.test(req.path);
+      if (req.method !== 'GET' && req.client && stockChanged) {
         res.on('finish', () => {
           if (res.statusCode >= 400) return;
           tenantStore.run({ dbName: req.client.dbName }, () => checkStockAlert(req.client._id))
@@ -6546,6 +6499,46 @@ async function run() {
       } catch (err) {
         res.status(500).send({ message: 'Stock load failed' });
       }
+    });
+
+    // Dashboard এর সব data এক request এ
+    app.get('/dashboard-data', async (req, res) => {
+      if (srOnlyId(req)) return res.status(403).send({ message: 'forbidden access' });
+      const cols = {
+        'sales': salesCollection,
+        'stock-purchase': stockPurchaseCollection,
+        'purchase': purchaseCollection,
+        'income': incomeCollection,
+        'expense': expenseCollection,
+        'routeExpense': routeExpenseCollection,
+        'damage-return': damageReturnCollection,
+        'sales-bulk-return': salesBulkReturnCollection,
+        'sales-damage': salesDamageCollection,
+        'purchase-bulk-return': purchaseBulkReturnCollection,
+        'investment': investmentCollection,
+        'adjustment': adjustmentCollection,
+        'transfer': transferCollection,
+        'purchase-due-payment': PurchaseDuePaymentCollection,
+        'sales-due-payment': SalesDuePaymentCollection,
+        'customer': customerCollection,
+        'company': companyCollection,
+        'stock-adjustment': stockAdjustmentCollection,
+      };
+      const [pools, ...lists] = await Promise.all([
+        loadStockPools(),
+        ...Object.values(cols).map((c) => c.find().toArray()),
+      ]);
+      const data = Object.fromEntries(Object.keys(cols).map((k, i) => [k, lists[i]]));
+      data['bulk-return-stock'] = {
+        all: {
+          batches: pools.map((x) => {
+            const paidQ = toNum(x.b.paidQty);
+            const cost = x.b.isFreeProduct || paidQ <= 0 ? 0 : Math.round((toNum(x.b.netCost) / paidQ) * 100) / 100;
+            return { batchId: String(x.b._id), cost, paid: x.paid };
+          }),
+        },
+      };
+      res.send(data);
     });
 
     app.get('/purchase-bulk-return', async (req, res) => {
